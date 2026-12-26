@@ -1,0 +1,190 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_version:
+        description: Numeric Bot version to package after the production build
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  DEBUG: "0"
+  PYTHON_DOTENV_DISABLED: "1"
+  ENABLE_TELEGRAM_NETWORK: "0"
+  ENABLE_TELEGRAM_ACCOUNT_NETWORK: "0"
+  ENABLE_BARK_NETWORK: "0"
+  ENABLE_PRIVATE_NOTICE_NETWORK: "0"
+  ENABLE_TRON_NETWORK: "0"
+
+jobs:
+  backend:
+    name: Django offline checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked Python dependencies
+        run: uv sync --locked
+
+      - name: Configure temporary Django keys
+        run: >-
+          uv run --no-sync python -c 'import secrets; print("SECRET_KEY=" + secrets.token_hex(32)); print("CONFIG_ENCRYPTION_KEY=" + secrets.token_hex(32))'
+          >> "$GITHUB_ENV"
+
+      - name: Run Django tests
+        run: uv run --no-sync python manage.py test botcore.tests
+
+      - name: Test Fuwu release tooling
+        run: uv run --no-sync python -m unittest discover -s scripts -p 'test_*fuwu_release.py'
+
+      - name: Test managed deployment
+        run: |
+          uv run --no-sync python -m unittest discover -s scripts -p 'test_switch_managed_image.py'
+          uv pip install --target "$RUNNER_TEMP/bot-deploy" gunicorn==27.0.1 whitenoise==6.12.0
+          PYTHONPATH="$PWD/deployment:$RUNNER_TEMP/bot-deploy" uv run --no-sync python manage.py test deployment.tests
+
+      - name: Run Django system checks
+        run: uv run --no-sync python manage.py check
+
+      - name: Check for missing migrations
+        run: uv run --no-sync python manage.py makemigrations --check --dry-run
+
+  mysql:
+    name: Django MySQL 8.4 checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      DATABASE_URL: mysql://bot:ci-bot-password@127.0.0.1:3306/bot
+    services:
+      mysql:
+        # 使用 Docker 官方镜像在 ECR Public 的副本，固定与 Docker Hub 相同的清单摘要。
+        image: public.ecr.aws/docker/library/mysql:8.4@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac
+        env:
+          MYSQL_ROOT_PASSWORD: ci-root-password
+          MYSQL_DATABASE: bot
+          MYSQL_USER: bot
+          MYSQL_PASSWORD: ci-bot-password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping --host=127.0.0.1 --protocol=tcp --silent"
+          --health-interval=5s --health-timeout=3s --health-retries=20
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Python 3.12
+        uses: astral-sh/setup-uv@c18668ad3cf93ea998bef934396af7bb5c839dc7 # v10.2.0
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install MySQL client headers and locked Python dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y default-libmysqlclient-dev pkg-config
+          uv sync --locked --extra mysql
+
+      - name: Configure temporary Django keys
+        run: >-
+          uv run --no-sync python -c 'import secrets; print("SECRET_KEY=" + secrets.token_hex(32)); print("CONFIG_ENCRYPTION_KEY=" + secrets.token_hex(32))'
+          >> "$GITHUB_ENV"
+
+      - name: Grant access to the temporary Django test database
+        env:
+          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+        run: >-
+          docker exec "$MYSQL_SERVICE_ID" sh -c
+          'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -e "GRANT ALL ON test_bot.* TO bot;"'
+
+      - name: Check schema and run Django tests on MySQL
+        run: |
+          uv run --no-sync python manage.py migrate --noinput
+          uv run --no-sync python manage.py check --database default
+          uv run --no-sync python manage.py test botcore.tests --noinput
+
+  frontend:
+    name: Vben typecheck and build
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: frontend/.node-version
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@ea17c68df8912ef543352723c149a84f56e3d413 # v6.1.0
+        with:
+          version: 10.33.0
+          package_json_file: frontend/package.json
+
+      - name: Install locked frontend dependencies
+        run: |
+          export PATH="${PNPM_HOME}:${PNPM_HOME}/bin:${PATH}"
+          command -v pnpm
+          pnpm install --frozen-lockfile
+
+      - name: Typecheck Vben
+        run: pnpm --filter @vben/web-antd typecheck
+
+      - name: Test management workflows and form schemas
+        run: >-
+          pnpm exec vitest run apps/web-antd/src/views/telegram
+          apps/web-antd/src/api/bot-api-error.test.ts
+          apps/web-antd/src/api/private-support.test.ts
+          apps/web-antd/src/api/request-csrf.test.ts
+          apps/web-antd/src/router/guard.test.ts
+          internal/vite-config/src/plugins/importmap.test.ts
+          packages/@core/ui-kit/form-ui/__tests__
+
+      - name: Build Vben
+        run: pnpm --filter @vben/web-antd build
+
+      - name: Package the tested revision for Fuwu
+        if: inputs.release_version
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
+        run: >-
+          python3 ../scripts/build_fuwu_release.py
+          --version "$RELEASE_VERSION" --revision "$GITHUB_SHA"
+          --frontend-dist apps/web-antd/dist --output "$RUNNER_TEMP/bot-release"
+
+      - name: Upload the release assets for the publish job
+        if: inputs.release_version
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bot-fuwu-release
+          path: ${{ runner.temp }}/bot-release/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+          overwrite: true
