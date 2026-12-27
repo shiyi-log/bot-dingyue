@@ -24,7 +24,8 @@ from botcore.models import (
     TelegramUpdateReceipt,
     TelegramUser,
 )
-from botcore.reading.services import article_reply_markup, publish_article
+from botcore.reading.callbacks import parse_reading_callback
+from botcore.reading.services import article_reply_markup, inline_results, publish_article
 from botcore.tron.telegram_message import TELEGRAM_TEXT_LIMIT, telegram_text_length
 
 
@@ -472,6 +473,24 @@ class TelegramReadingTests(TestCase):
             self.assertEqual(self.article.channel_message_id, 68)
             self.assertEqual(self.article.title, "第一篇文章")
             self.assertIsNone(self.article.publication_started_at)
+
+    def test_largest_article_id_fits_both_telegram_limits_and_round_trips(self):
+        # 模拟最大 BigAutoField，避免真实插入导致 MySQL 自增序列耗尽。
+        self.article.pk = 2**63 - 1
+        with patch.object(TelegramReadingArticle.objects, "filter") as articles:
+            articles.return_value.order_by.return_value = [self.article]
+            [result] = inline_results(self.bot, "", "supergroup")
+        self.assertLessEqual(len(result["id"].encode()), 64)
+        self.assertEqual(result["reply_markup"], article_reply_markup(self.article))
+        data = result["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        self.assertLessEqual(len(data.encode()), 64)
+        parsed = parse_reading_callback({"callback_query": {
+            "id": "click", "from": {"id": 12}, "data": data, "inline_message_id": "m", "chat_instance": "t",
+        }})
+        self.assertEqual(parsed.article_id, self.article.pk)
+        self.article.pk = 10**64
+        with self.assertRaises(ValueError):
+            article_reply_markup(self.article)
 
     def test_publish_reuses_known_channel_message_for_edits(self):
         class PublishTransport:

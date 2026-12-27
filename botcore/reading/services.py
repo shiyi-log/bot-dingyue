@@ -73,21 +73,34 @@ def _bound_article(article_id: int, bot: TelegramBot, telegram_bot_id: int) -> T
     """轮询进程可能还持有换绑前的对象，传输身份必须同时匹配当前数据库记录。"""
     if not is_valid_update_id(telegram_bot_id) or bot.telegram_id != telegram_bot_id:
         return None
+    # 身份复核与分享、点击同事务，直到奖励和授权一起提交。更新入口已先取得机器人写锁。
+    if not TelegramBot.objects.select_for_update().filter(
+        pk=bot.pk, enabled=True, telegram_id=telegram_bot_id,
+    ).exists():
+        return None
     article = _article(article_id, bot)
     if not article or not article.bot.enabled or article.bot.telegram_id != telegram_bot_id:
         return None
     return article
 
 
+def _article_key(article: TelegramReadingArticle) -> str:
+    # 有符号 64 位主键最多 19 个 ASCII 字节。lr: 回调最多 22 字节，最长结果 ID 为 38 字节。
+    if not is_valid_update_id(article.pk):
+        raise ValueError("文章编号不在有效范围内。")
+    return str(article.pk)
+
+
 def article_reply_markup(article: TelegramReadingArticle) -> dict[str, Any]:
     """公开卡片只带摘要和两个动作，不把全文写回频道消息。"""
+    key = _article_key(article)
     return {
         "inline_keyboard": [[
-            {"text": "查看文章", "callback_data": f"lr:{article.pk}"},
+            {"text": "查看文章", "callback_data": f"lr:{key}"},
             {
                 "text": "分享文章",
                 "switch_inline_query_chosen_chat": {
-                    "query": str(article.pk),
+                    "query": key,
                     "allow_user_chats": False,
                     "allow_bot_chats": False,
                     "allow_group_chats": True,
@@ -125,7 +138,7 @@ def inline_results(bot: TelegramBot, query: str, chat_type: str = "") -> list[di
     for article in articles[:20]:
         result.append({
             "type": "article",
-            "id": f"{INLINE_RESULT_PREFIX}{article.pk}:{target_type}",
+            "id": f"{INLINE_RESULT_PREFIX}{_article_key(article)}:{target_type}",
             "title": article.title,
             "description": "限时阅读文章",
             "input_message_content": {"message_text": _public_summary(article)},
@@ -200,11 +213,14 @@ def record_chosen_inline_result(
 
 
 def _grant_access_locked(
-    *, bot: TelegramBot, article: TelegramReadingArticle, user: TelegramUser,
+    *, bot: TelegramBot, telegram_bot_id: int, article: TelegramReadingArticle, user: TelegramUser,
     duration: timedelta, source: str, now: datetime,
 ) -> TelegramReadingAccess:
+    # 传入已核实的身份，绝不使用换绑后的新身份兜底，也不接续其他身份的到期时间。
+    if not is_valid_update_id(telegram_bot_id) or bot.telegram_id != telegram_bot_id or bot.pk != article.bot_id:
+        raise ValueError("机器人身份与授权请求不一致。")
     access, _ = TelegramReadingAccess.objects.select_for_update().get_or_create(
-        bot=bot, telegram_bot_id=bot.telegram_id or 0, channel=article.channel, user=user,
+        bot=bot, telegram_bot_id=telegram_bot_id, channel=article.channel, user=user,
         defaults={"expires_at": now, "source": source},
     )
     start = max(now, access.expires_at)
@@ -224,12 +240,14 @@ def _grant_access_locked(
 
 @transaction.atomic
 def grant_reading_access(
-    *, bot: TelegramBot, article: TelegramReadingArticle, user: TelegramUser,
+    *, bot: TelegramBot, telegram_bot_id: int, article: TelegramReadingArticle, user: TelegramUser,
     duration: timedelta, source: str = TelegramReadingAccess.Source.ADMIN,
     now: datetime | None = None,
 ) -> TelegramReadingAccess:
     now = now or timezone.now()
-    return _grant_access_locked(bot=bot, article=article, user=user, duration=duration, source=source, now=now)
+    return _grant_access_locked(
+        bot=bot, telegram_bot_id=telegram_bot_id, article=article, user=user, duration=duration, source=source, now=now,
+    )
 
 
 def _try_reward(
@@ -272,7 +290,7 @@ def _try_reward(
     )
     if created:
         _grant_access_locked(
-            bot=bot, article=article, user=card.sharer,
+            bot=bot, telegram_bot_id=telegram_bot_id, article=article, user=card.sharer,
             duration=timedelta(minutes=reward.minutes), source=TelegramReadingAccess.Source.SHARE_REWARD, now=now,
         )
         card.rewarded_at = now

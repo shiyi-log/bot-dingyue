@@ -85,6 +85,27 @@ class ReadingGrantConcurrencyTests(TransactionTestCase):
         self.assertFalse(ReadingGrantReceipt.objects.exists())
         self.assertFalse(TelegramReadingAccess.objects.exists())
 
+    def test_new_identity_manual_grant_does_not_extend_the_previous_identity_expiry(self):
+        now = timezone.now()
+        old_end = now + timedelta(days=90)
+        TelegramReadingAccess.objects.create(
+            bot=self.bot, telegram_bot_id=7001, user=self.reader, channel=self.channel,
+            source=TelegramReadingAccess.Source.SHARE_REWARD, expires_at=old_end,
+        )
+        TelegramBot.objects.filter(pk=self.bot.pk).update(telegram_id=7002)
+        key = uuid4()
+        with patch("django.utils.timezone.now", return_value=now):
+            result = self.race(key, key)
+        self.assertCountEqual([replayed for _, replayed in result], [True, False])
+        new_end = now + timedelta(minutes=10)
+        receipt = ReadingGrantReceipt.objects.get()
+        self.assertEqual((receipt.telegram_bot_id, receipt.expires_at), (7002, new_end))
+        access = TelegramReadingAccess.objects.filter(bot=self.bot, channel=self.channel, user=self.reader)
+        self.assertCountEqual(
+            access.values_list("telegram_bot_id", "expires_at", "source"),
+            [(7001, old_end, "share_reward"), (7002, new_end, "admin")],
+        )
+
     def test_storage_failure_after_extension_rolls_back_receipt_and_access(self):
         key = uuid4()
         save = ReadingGrantReceipt.save
