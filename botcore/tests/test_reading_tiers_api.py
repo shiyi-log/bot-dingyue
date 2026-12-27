@@ -18,7 +18,9 @@ from botcore.models import (
     TelegramGroup,
     TelegramReadingAccess,
     TelegramReadingArticle,
+    TelegramReadingReward,
     TelegramReadingSettings,
+    TelegramReadingShareCard,
     TelegramUser,
 )
 
@@ -52,6 +54,73 @@ class ReadingTiersAPITests(TestCase):
 
     def patch_settings(self, **changes):
         return self.client.patch(SETTINGS, {"bot": self.bot.pk, **changes}, format="json")
+
+    def test_article_ownership_is_immutable_for_patch_and_put(self):
+        channel = TelegramGroup.objects.create(telegram_id=-1007999, group_type="channel")
+        for bot, source in ((self.other, self.channel), (self.bot, channel), (self.other, channel)):
+            TelegramBotGroup.objects.create(bot=bot, group=source, group_type="channel")
+        article = TelegramReadingArticle.objects.create(
+            bot=self.bot, channel=self.channel, channel_message_id=60, tier="paid", title="原始标题",
+        )
+        url = f"{ARTICLES}{article.pk}/"
+        data = {"bot": self.bot.pk, "channel": self.channel.pk, "title": "新版", "summary": "摘要", "body": "全文"}
+        for method in (self.client.patch, self.client.put):
+            with self.subTest(method=method.__name__):
+                saved = method(url, data, format="json")
+                self.assertEqual(saved.status_code, 200, saved.data)
+                self.assertEqual(saved.data["tier"], "paid")
+                for changes in (
+                    {"bot": self.other.pk}, {"channel": channel.pk}, {"bot": self.other.pk, "channel": channel.pk},
+                ):
+                    rejected = method(url, {**data, **changes, "title": "不应保存"}, format="json")
+                    self.assertEqual(rejected.status_code, 400)
+                    self.assertTrue(changes.keys() & rejected.data.keys())
+        article.refresh_from_db()
+        self.assertEqual((article.bot_id, article.channel_id), (self.bot.pk, self.channel.pk))
+        self.assertEqual((article.title, article.channel_message_id, article.tier), ("新版", 60, "paid"))
+
+    def test_publication_blocks_changes_and_deletion(self):
+        article = TelegramReadingArticle.objects.create(
+            bot=self.bot, channel=self.channel, title="发布中", publication_started_at=timezone.now(),
+        )
+        url = f"{ARTICLES}{article.pk}/"
+        for method in (self.client.patch, self.client.put, self.client.delete):
+            response = method(url, {"enabled": False}, format="json")
+            self.assertEqual(response.status_code, 409)
+            self.assertIn("正在发布", response.data["detail"])
+        article.refresh_from_db()
+        self.assertTrue(article.enabled)
+        self.assertIsNotNone(article.publication_started_at)
+        TelegramReadingArticle.objects.filter(pk=article.pk).update(publication_started_at=None)
+        self.assertEqual(self.client.delete(url).status_code, 204)
+
+    def test_article_with_rewards_can_be_disabled_but_cannot_be_deleted(self):
+        article = TelegramReadingArticle.objects.create(bot=self.bot, channel=self.channel)
+        card = TelegramReadingShareCard.objects.create(
+            bot=self.bot, article=article, inline_message_id="test-rewarded", sharer=self.reader,
+            result_id=f"article:{article.pk}:group",
+        )
+        reward = TelegramReadingReward.objects.create(
+            bot=self.bot, channel=self.channel, sharer=self.reader, clicker=self.reader, card=card,
+            target_chat_instance="test-chat", reward_date=date(2026, 12, 1), minutes=60,
+        )
+        url = f"{ARTICLES}{article.pk}/"
+        response = self.client.delete(url)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("已有分享奖励", response.data["detail"])
+        self.assertEqual(self.client.patch(url, {"enabled": False}, format="json").status_code, 200)
+        article.refresh_from_db()
+        self.assertFalse(article.enabled)
+        self.assertTrue(TelegramReadingReward.objects.filter(pk=reward.pk, card=card).exists())
+
+    def test_share_lifetime_has_an_inclusive_upper_bound(self):
+        for hours in (1, 8760):
+            self.assertEqual(self.patch_settings(card_valid_hours=hours).data["card_valid_hours"], hours)
+        for hours in (0, 8761, 2**31 - 1):
+            response = self.patch_settings(card_valid_hours=hours)
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("card_valid_hours", response.data)
+        self.assertEqual(TelegramReadingSettings.objects.get().card_valid_hours, 8760)
 
     def test_legacy_creation_default_tier_updates_and_grants(self):
         response = self.client.post(ARTICLES, {

@@ -4,11 +4,12 @@ from datetime import timedelta
 
 from django.db import transaction
 from django.db.models import F
+from django.db.models.deletion import ProtectedError
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import never_cache
 from rest_framework import generics, serializers, status, viewsets
 from rest_framework.decorators import action
-from rest_framework.exceptions import NotFound, PermissionDenied
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
@@ -28,7 +29,15 @@ from botcore.models import (
     TelegramReadingSettings,
     TelegramUser,
 )
-from botcore.reading.services import grant_reading_access, publish_article, reading_settings
+from botcore.reading.services import (
+    MAX_CARD_HOURS,
+    PublicationConflict,
+    PublicationUnknown,
+    grant_reading_access,
+    publication_busy,
+    publish_article,
+    reading_settings,
+)
 from botcore.tron.persistence import reserve_sqlite_write
 
 
@@ -72,6 +81,11 @@ class ReadingArticleSerializer(serializers.ModelSerializer):
     def validate(self, attrs):
         bot = attrs.get("bot") or getattr(self.instance, "bot", None)
         channel = attrs.get("channel") or getattr(self.instance, "channel", None)
+        if self.instance is not None:
+            if bot.pk != self.instance.bot_id:
+                raise serializers.ValidationError({"bot": "已有文章不能更换机器人，请新建文章。"})
+            if channel.pk != self.instance.channel_id:
+                raise serializers.ValidationError({"channel": "已有文章不能更换来源频道，请新建文章。"})
         if bot is not None and channel is not None and not TelegramGroup.objects.filter(
             pk=channel.pk, group_type=TelegramGroup.GroupType.CHANNEL,
         ).exists():
@@ -81,6 +95,13 @@ class ReadingArticleSerializer(serializers.ModelSerializer):
         ).exists():
             raise serializers.ValidationError({"channel": "该频道尚未被当前机器人记录，不能发布限时阅读文章。"})
         return attrs
+
+    def update(self, instance, validated_data):
+        # 编辑只写客户端声明的字段，保留发布状态、频道消息编号和旧客户端未提交的层级。
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        instance.save(update_fields=[*validated_data, "updated_at"])
+        return instance
 
 
 class ReadingSettingsSerializer(serializers.ModelSerializer):
@@ -110,10 +131,14 @@ class ReadingSettingsSerializer(serializers.ModelSerializer):
             raise serializers.ValidationError("请选择当前机器人已上架且未绑定其他服务的订阅商品。")
         return value
 
+    def validate_card_valid_hours(self, value):
+        if not 1 <= value <= MAX_CARD_HOURS:
+            raise serializers.ValidationError(f"分享卡片有效期须为 1 至 {MAX_CARD_HOURS} 小时。")
+        return value
+
     def validate(self, attrs):
-        for key in ("reward_minutes", "card_valid_hours"):
-            if key in attrs and attrs[key] <= 0:
-                raise serializers.ValidationError({key: "必须为正整数。"})
+        if attrs.get("reward_minutes", 1) <= 0:
+            raise serializers.ValidationError({"reward_minutes": "必须为正整数。"})
         if attrs.get("daily_reward_limit", 1) != 1:
             raise serializers.ValidationError({"daily_reward_limit": "同一分享者在同一目标每天限领一次，北京时间 04:00 重置。"})
         if attrs.get("cumulative_access_limit_minutes", 1) == 0:
@@ -144,6 +169,11 @@ class ReadingGrantSerializer(serializers.Serializer):
     duration_minutes = serializers.IntegerField(min_value=1, max_value=525600)
 
 
+class ReadingPublicationBusy(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "文章正在发布，请稍后再试。"
+
+
 class TelegramReadingArticleViewSet(viewsets.ModelViewSet):
     queryset = TelegramReadingArticle.objects.select_related("bot", "channel").order_by("-updated_at", "-id")
     serializer_class = ReadingArticleSerializer
@@ -156,11 +186,47 @@ class TelegramReadingArticleViewSet(viewsets.ModelViewSet):
         "publish": "reading.manage", "grant": "reading.manage",
     }
 
+    def _locked_article(self):
+        # SQLite 要在读取发布标记之前保留写锁，MySQL 仅锁文章行。
+        articles = self.filter_queryset(self.get_queryset()).select_related(None)
+        reserve_sqlite_write(TelegramReadingArticle.objects.filter(pk__isnull=True), "enabled")
+        article = generics.get_object_or_404(articles.select_for_update(), pk=self.kwargs["pk"])
+        self.check_object_permissions(self.request, article)
+        if publication_busy(article):
+            raise ReadingPublicationBusy()
+        return article
+
+    @retry_sqlite_write
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        serializer = self.get_serializer(
+            self._locked_article(), data=request.data, partial=kwargs.get("partial", False),
+        )
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        return Response(serializer.data)
+
+    @retry_sqlite_write
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        try:
+            self.perform_destroy(self._locked_article())
+        except ProtectedError:
+            return Response({"detail": "已有分享奖励，请改为停用。"}, status=status.HTTP_409_CONFLICT)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
     @action(detail=True, methods=["post"])
     def publish(self, request, pk=None):
         article = self.get_object()
         try:
             article = publish_article(article)
+        except PublicationConflict as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        except PublicationUnknown:
+            return Response(
+                {"detail": "无法确认发布结果，请先核对频道消息。确认未发出后，至少等待 5 分钟再试。"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
         except TelegramNetworkDisabled as exc:
             return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
         except TelegramReplyRejected as exc:

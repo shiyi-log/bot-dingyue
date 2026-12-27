@@ -381,6 +381,33 @@ class TelegramReadingTests(TestCase):
         handle_update(click, self.transport, bot=self.bot)
         self.assertIn("这是受限全文。", self.transport.messages[-1][1])
 
+    def test_old_card_duration_is_bounded_before_recording_a_share(self):
+        TelegramReadingSettings.objects.filter(bot=self.bot).update(card_valid_hours=100_000_000)
+        self._share()
+        card = TelegramReadingShareCard.objects.get()
+        self.assertEqual(card.expires_at - card.selected_at, timedelta(days=365))
+
+    def test_uncertain_publication_blocks_immediate_replay_and_explicit_rejection_allows_retry(self):
+        url = f"/api/reading/articles/{self.article.pk}/"
+        with patch.object(TelegramBot, "resolve_token", return_value="fake"), \
+             patch("botcore.reading.services.TelegramBotAPITransport") as transport:
+            send = transport.return_value.send_message_with_id
+            send.side_effect = [TimeoutError(), TelegramReplyRejected(403), 68]
+            failed = self.client.post(url + "publish/")
+            self.assertEqual(failed.status_code, 502)
+            self.assertIn("核对频道", failed.json()["detail"])
+            self.assertEqual(self.client.post(url + "publish/").status_code, 409)
+            self.assertEqual(self.client.patch(url, {"title": "不能改"}, format="json").status_code, 409)
+            self.assertEqual(self.client.delete(url).status_code, 409)
+            send.assert_called_once()
+            with patch("django.utils.timezone.now", return_value=timezone.now() + timedelta(minutes=6)):
+                self.assertEqual(self.client.post(url + "publish/").status_code, 502)
+                self.assertEqual(self.client.post(url + "publish/").status_code, 200)
+            self.article.refresh_from_db()
+            self.assertEqual(self.article.channel_message_id, 68)
+            self.assertEqual(self.article.title, "第一篇文章")
+            self.assertIsNone(self.article.publication_started_at)
+
     def test_publish_reuses_known_channel_message_for_edits(self):
         class PublishTransport:
             def __init__(self, token):

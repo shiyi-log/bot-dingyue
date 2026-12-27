@@ -307,6 +307,7 @@ function openCreate() {
 }
 
 function openEdit(article: TelegramReadingArticle) {
+  if (!canManage.value || article.bot !== botId.value) return;
   editingArticle.value = article;
   Object.assign(editorDraft, {
     body: article.body,
@@ -321,6 +322,7 @@ function openEdit(article: TelegramReadingArticle) {
 }
 
 function selectEditorChannel(option: undefined | { value: number }) {
+  if (editingArticle.value) return;
   editorDraft.channel = option?.value ?? 0;
 }
 
@@ -337,11 +339,19 @@ async function saveArticle() {
   editorSaving.value = true;
   try {
     const saved = editing
-      ? await updateTelegramReadingArticleApi(editing.id, payload)
+      ? await updateTelegramReadingArticleApi(editing.id, {
+          bot: editing.bot,
+          body: payload.body,
+          enabled: payload.enabled,
+          summary: payload.summary,
+          tier: payload.tier,
+          title: payload.title,
+        })
       : await createTelegramReadingArticleApi(payload);
     if (current !== request) return;
     if (
       saved?.bot !== payload.bot ||
+      saved.channel !== payload.channel ||
       saved.tier !== payload.tier ||
       (editing && saved.id !== editing.id)
     ) {
@@ -360,6 +370,7 @@ async function saveArticle() {
 }
 
 function confirmPublish(article: TelegramReadingArticle) {
+  const current = request;
   Modal.confirm({
     title: article.published_at ? '重新发布文章摘要？' : '发布文章摘要？',
     content:
@@ -367,6 +378,12 @@ function confirmPublish(article: TelegramReadingArticle) {
     okText: '发布',
     cancelText: '取消',
     async onOk() {
+      if (
+        current !== request ||
+        !canManage.value ||
+        article.bot !== botId.value
+      )
+        return;
       try {
         await publishTelegramReadingArticleApi(article.id);
         message.success('文章摘要已发布。');
@@ -381,6 +398,7 @@ function confirmPublish(article: TelegramReadingArticle) {
 }
 
 function confirmDelete(article: TelegramReadingArticle) {
+  const current = request;
   Modal.confirm({
     title: '删除文章？',
     content: '删除会使该文章的阅读按钮失效，已发出的频道消息不会自动撤回。',
@@ -388,6 +406,12 @@ function confirmDelete(article: TelegramReadingArticle) {
     okType: 'danger',
     cancelText: '取消',
     async onOk() {
+      if (
+        current !== request ||
+        !canManage.value ||
+        article.bot !== botId.value
+      )
+        return;
       try {
         await deleteTelegramReadingArticleApi(article.id);
         message.success('文章已删除。');
@@ -745,10 +769,14 @@ watch(
                   <InputNumber
                     v-model:value="settingsDraft.card_valid_hours"
                     :min="1"
+                    :max="8760"
+                    :precision="0"
+                    aria-label="分享卡片有效小时数"
                     :disabled="!canManage || savingSettings"
                   />
                   <p class="form-help">
-                    卡片须在有效期内点击核验。每张卡片只能获奖一次，跨日再点也不加时。
+                    可设为 1 至 8760
+                    小时。卡片须在有效期内点击核验。每张卡片只能获奖一次，跨日再点也不加时。
                   </p>
                 </Form.Item>
                 <Form.Item label="每日奖励次数">
@@ -837,7 +865,17 @@ watch(
     @ok="saveArticle"
   >
     <Form layout="vertical" :disabled="editorSaving">
-      <Form.Item label="来源频道" required>
+      <Form.Item v-if="editingArticle" label="机器人与来源频道">
+        <div class="break-all">
+          {{ editingArticle.bot_name }} · #{{ editingArticle.bot }} /
+          {{ editingArticle.channel_title }} ·
+          {{ editingArticle.channel_telegram_id }}
+        </div>
+        <p class="form-help">
+          文章归属不可更改。如需更换机器人或频道，请新建文章。
+        </p>
+      </Form.Item>
+      <Form.Item v-else label="来源频道" required>
         <EntitySelect
           class="w-full"
           :value="editorDraft.channel || undefined"
@@ -868,11 +906,16 @@ watch(
         />
       </Form.Item>
       <Form.Item label="标题" required>
-        <Input v-model:value="editorDraft.title" :maxlength="255" />
+        <Input
+          v-model:value="editorDraft.title"
+          :maxlength="255"
+          aria-label="标题"
+        />
       </Form.Item>
       <Form.Item label="公开摘要" required>
         <Input.TextArea
           v-model:value="editorDraft.summary"
+          aria-label="公开摘要"
           :maxlength="4096"
           :auto-size="{ minRows: 3, maxRows: 8 }"
         />
@@ -880,6 +923,7 @@ watch(
       <Form.Item label="受限全文" required>
         <Input.TextArea
           v-model:value="editorDraft.body"
+          aria-label="受限全文"
           :maxlength="4096"
           :auto-size="{ minRows: 6, maxRows: 14 }"
         />

@@ -5,7 +5,7 @@ from datetime import UTC, date, datetime, timedelta
 from threading import Barrier, Event
 from unittest.mock import patch
 
-from django.db import connections
+from django.db import connection, connections
 from django.test import TransactionTestCase
 
 from botcore.bot.updates import TelegramReplyInProgress, handle_update
@@ -21,6 +21,7 @@ from botcore.models import (
     TelegramReadingShareCard,
 )
 from botcore.tests.test_reading import ReadingTransport
+from botcore.reading.services import PublicationConflict, publish_article
 
 
 class ReadingConcurrencyTests(TransactionTestCase):
@@ -45,6 +46,41 @@ class ReadingConcurrencyTests(TransactionTestCase):
         return TelegramReadingArticle.objects.create(
             bot=self.bot, channel=channel, title="文章", summary="公开摘要", body="仅授权读者可见",
         )
+
+    def test_first_publication_excludes_competitors_without_holding_a_write_transaction(self):
+        started, finish = Event(), Event()
+
+        def send(*args):
+            self.assertFalse(connection.in_atomic_block)
+            started.set()
+            self.assertTrue(finish.wait(15))
+            return 73
+
+        def publish():
+            try:
+                return publish_article(TelegramReadingArticle.objects.get(pk=self.article.pk))
+            finally:
+                connections.close_all()
+
+        with patch.object(TelegramBot, "resolve_token", return_value="fake"), \
+             patch("botcore.reading.services.TelegramBotAPITransport") as transport, \
+             ThreadPoolExecutor(max_workers=1) as pool:
+            transport.return_value.send_message_with_id.side_effect = send
+            first = pool.submit(publish)
+            try:
+                self.assertTrue(started.wait(15))
+                current = TelegramReadingArticle.objects.get(pk=self.article.pk)
+                with self.assertRaises(PublicationConflict):
+                    publish_article(current)
+            finally:
+                finish.set()
+            self.assertEqual(first.result().channel_message_id, 73)
+            with self.assertRaises(PublicationConflict):
+                publish_article(self.article)
+            transport.return_value.send_message_with_id.assert_called_once()
+        self.article.refresh_from_db()
+        self.assertIsNone(self.article.publication_started_at)
+        self.assertEqual(self.article.channel_message_id, 73)
 
     def _share(self, update_id=1, card="first", article=None, sharer=101):
         return {"update_id": update_id, "chosen_inline_result": {

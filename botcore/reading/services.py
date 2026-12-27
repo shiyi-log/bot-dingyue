@@ -6,12 +6,13 @@ import re
 from datetime import datetime, timedelta
 from typing import Any
 
-from django.db import transaction
+from django.db import DatabaseError, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from botcore.bot.transport import (
     MAX_TELEGRAM_IDENTIFIER, TelegramBotAPITransport, TelegramCredentialsRejected,
-    TelegramNetworkDisabled, TelegramTransport, is_valid_update_id,
+    TelegramNetworkDisabled, TelegramReplyRejected, TelegramTransport, is_valid_update_id,
 )
 from botcore.db_retry import retry_sqlite_write
 from botcore.models import (
@@ -33,6 +34,8 @@ from botcore.tron.telegram_message import TELEGRAM_TEXT_LIMIT, telegram_text_len
 
 INLINE_RESULT_PREFIX = "article:"
 SHARE_CHAT_TYPES = {"group", "supergroup", "channel"}
+MAX_CARD_HOURS = 8760
+PUBLICATION_WINDOW = timedelta(minutes=5)
 
 
 def reading_settings(bot: TelegramBot) -> TelegramReadingSettings:
@@ -177,7 +180,8 @@ def record_chosen_inline_result(
         inline_message_id=inline_message_id,
         sharer=sharer,
         selected_at=now,
-        expires_at=now + timedelta(hours=settings.card_valid_hours),
+        # 旧后台曾允许录入超长有效期，历史异常配置不能阻断后续更新。
+        expires_at=now + timedelta(hours=min(settings.card_valid_hours, MAX_CARD_HOURS)),
         target_chat_type=target_type,
     )
 
@@ -191,7 +195,10 @@ def _grant_access_locked(
         defaults={"expires_at": now, "source": source},
     )
     start = max(now, access.expires_at)
-    end = start + duration
+    try:
+        end = start + duration
+    except OverflowError:
+        end = datetime.max.replace(tzinfo=now.tzinfo)
     settings = reading_settings(bot)
     if settings.cumulative_access_limit_minutes is not None:
         # 降低上限后，新的奖励不能缩短先前已经授予的时长。
@@ -376,6 +383,36 @@ def reading_callback_replies(
     return [_preview(article, callback.sender_id, f"本篇需要积分订阅。发送 /redeem 用 100 积分兑换 10 天。\n{hint}")]
 
 
+class PublicationConflict(Exception):
+    """其他请求已开始发布，或当前页面中的文章版本已过期。"""
+
+
+class PublicationUnknown(Exception):
+    """发帖结果无法确认，必须先核对目标频道。"""
+
+
+def publication_busy(article: TelegramReadingArticle) -> bool:
+    started = article.publication_started_at
+    return started is not None and started > timezone.now() - PUBLICATION_WINDOW
+
+
+@retry_sqlite_write
+def _claim_publication(article: TelegramReadingArticle, started: datetime) -> bool:
+    # 单条条件写入取得发布资格。编辑、删除和再次发布不能覆盖正在处理的快照。
+    return bool(TelegramReadingArticle.objects.filter(
+        Q(publication_started_at__isnull=True) | Q(publication_started_at__lte=started - PUBLICATION_WINDOW),
+        pk=article.pk, bot_id=article.bot_id, channel_id=article.channel_id, enabled=True,
+        channel_message_id=article.channel_message_id, updated_at=article.updated_at,
+    ).update(publication_started_at=started))
+
+
+@retry_sqlite_write
+def _finish_publication(article_id: int, started: datetime, **result) -> bool:
+    return bool(TelegramReadingArticle.objects.filter(
+        pk=article_id, publication_started_at=started,
+    ).update(publication_started_at=None, **result))
+
+
 def publish_article(article: TelegramReadingArticle) -> TelegramReadingArticle:
     """通过 Bot API 只发布摘要和按钮，全文不写入频道。"""
     if not TelegramBotGroup.objects.filter(
@@ -388,11 +425,31 @@ def publish_article(article: TelegramReadingArticle) -> TelegramReadingArticle:
     transport = TelegramBotAPITransport(token)
     text = _public_summary(article)
     markup = article_reply_markup(article)
-    if article.channel_message_id:
-        # 已有消息只编辑原摘要。编辑结果未知时不再自动新发一条，避免重试造成重复公开帖。
-        transport.edit_message_text(article.channel.telegram_id, article.channel_message_id, text, markup)
-    else:
-        article.channel_message_id = transport.send_message_with_id(article.channel.telegram_id, text, markup)
-    article.published_at = timezone.now()
-    article.save(update_fields=["channel_message_id", "published_at", "updated_at"])
+    started = timezone.now()
+    if not _claim_publication(article, started):
+        raise PublicationConflict("文章已变更、已停用或正在发布，请先核对频道并刷新。")
+    # 网络请求在自动提交的条件写入之后，数据库重试绝不能重放外发。
+    message_id = article.channel_message_id
+    try:
+        if message_id:
+            transport.edit_message_text(article.channel.telegram_id, message_id, text, markup)
+        else:
+            message_id = transport.send_message_with_id(article.channel.telegram_id, text, markup)
+    except (TelegramCredentialsRejected, TelegramNetworkDisabled, TelegramReplyRejected):
+        _finish_publication(article.pk, started)
+        raise
+    except (OSError, RuntimeError, ValueError) as exc:
+        # 超时可能已经发帖，保留五分钟的发布占位，禁止立即重发。
+        raise PublicationUnknown from exc
+    now = timezone.now()
+    try:
+        if not _finish_publication(
+            article.pk, started, channel_message_id=message_id, published_at=now, updated_at=now,
+        ):
+            raise PublicationUnknown
+    except DatabaseError as exc:
+        raise PublicationUnknown from exc
+    article.channel_message_id = message_id
+    article.updated_at = article.published_at = now
+    article.publication_started_at = None
     return article

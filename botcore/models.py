@@ -398,6 +398,7 @@ class TelegramReadingArticle(models.Model):
     bot = models.ForeignKey(TelegramBot, on_delete=models.CASCADE, related_name="reading_articles")
     channel = models.ForeignKey(TelegramGroup, on_delete=models.PROTECT, related_name="reading_articles")
     channel_message_id = models.PositiveBigIntegerField(null=True, blank=True)
+    publication_started_at = models.DateTimeField(null=True, editable=False)
     title = models.CharField(max_length=255)
     summary = models.TextField(max_length=4096)
     body = models.TextField(max_length=4096)

@@ -1,10 +1,10 @@
 import { createApp, nextTick, shallowRef } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 
-import { message } from 'ant-design-vue';
+import { message, Modal } from 'ant-design-vue';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { choose, click } from '../commerce/commerce-test-helpers';
+import { choose, click, input } from '../commerce/commerce-test-helpers';
 import { pendingResponse } from '../lightsail/pending-response';
 import ReadingPage from './index.vue';
 
@@ -91,7 +91,19 @@ async function mount(
       };
     }
     if (url === '/reading/articles/1/' && method === 'PATCH')
-      return { data: { ...data, id: 1 } };
+      return { data: { ...data, channel: 3, id: 1 } };
+    if (url === '/reading/articles/' && method === 'POST')
+      return { data: { ...data, id: 4 } };
+    if (url === '/groups/') {
+      return {
+        data: {
+          count: 1,
+          results: [
+            { id: 7, title: '新来源频道', bot: 1, group_type: 'channel' },
+          ],
+        },
+      };
+    }
     if (url === '/reading/points/') return { data: { count: 0, results: [] } };
     const bot = params.bot;
     if (bot === 1) await beforeFirstBotRead?.(url);
@@ -103,7 +115,9 @@ async function mount(
         ? ['points', 'free', 'paid'].map((tier, i) => ({
             body: '受限内容',
             bot,
+            bot_name: '阅读机器人',
             channel: 3,
+            channel_telegram_id: '-100000000000007',
             channel_title: '文章频道',
             enabled: true,
             id: i + 1,
@@ -153,9 +167,11 @@ const checked = () =>
 
 afterEach(() => {
   unmount?.();
+  Modal.destroyAll();
   message.destroy();
   document.body.replaceChildren();
   request.mockReset();
+  vi.restoreAllMocks();
   canEditProducts.value = true;
 });
 
@@ -163,6 +179,11 @@ it('提示目标会话的奖励重置时间，保存时保留已关闭的开关�
   await mount();
   await openTab('阅读设置');
   await vi.waitFor(() => expect(checked()).toBe('false'));
+  expect(
+    pane()
+      ?.querySelector('[aria-label="分享卡片有效小时数"]')
+      ?.getAttribute('aria-valuemax'),
+  ).toBe('8760');
   for (const word of ['查看文章', '北京时间', '04:00', '同一目标']) {
     expect(document.body.textContent).toContain(word);
   }
@@ -234,6 +255,13 @@ it('三层独立显示，仅积分文章允许手工授权，编辑时提交所�
     expect(row?.textContent?.includes('授权')).toBe(id === 1);
   }
   await click('编辑');
+  await vi.waitFor(() => {
+    const dialog = document.querySelector('[role="dialog"]');
+    expect(dialog?.textContent).toContain('阅读机器人 · #1');
+    expect(dialog?.textContent).toContain('文章频道 · -100000000000007');
+    expect(dialog?.querySelector('[aria-label="选择频道"]')).toBeNull();
+    expect(dialog?.querySelector('[aria-label="选择机器人"]')).toBeNull();
+  });
   const option = await vi.waitFor(() => {
     const radio = document.querySelector<HTMLInputElement>(
       'input[type="radio"][value="paid"]',
@@ -248,13 +276,82 @@ it('三层独立显示，仅积分文章允许手工授权，编辑时提交所�
   await vi.waitFor(() =>
     expect(request).toHaveBeenCalledWith(
       expect.objectContaining({
-        data: expect.objectContaining({ bot: 1, channel: 3, tier: 'paid' }),
+        data: expect.objectContaining({ bot: 1, tier: 'paid' }),
         method: 'PATCH',
         url: '/reading/articles/1/',
       }),
     ),
   );
+  expect(
+    request.mock.calls.find(([c]) => c.method === 'PATCH')?.[0].data,
+  ).not.toHaveProperty('channel');
 });
+
+it('新建文章仍可选择来源频道及免费订阅层', async () => {
+  await mount();
+  await click('新建文章');
+  await vi.waitFor(() =>
+    expect(document.querySelector('[aria-label="选择频道"]')).toBeTruthy(),
+  );
+  await choose('选择频道', '新来源频道');
+  document
+    .querySelector<HTMLInputElement>('input[type="radio"][value="free"]')!
+    .click();
+  await input('标题', '免费文章');
+  for (const label of ['公开摘要', '受限全文']) {
+    const area = document.querySelector<HTMLTextAreaElement>(
+      `textarea[aria-label="${label}"]`,
+    )!;
+    area.value = label;
+    area.dispatchEvent(new Event('input', { bubbles: true }));
+  }
+  await nextTick();
+  await click('保存');
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        url: '/reading/articles/',
+        method: 'POST',
+        data: expect.objectContaining({
+          bot: 1,
+          channel: 7,
+          tier: 'free',
+          title: '免费文章',
+          body: '受限全文',
+          summary: '公开摘要',
+        }),
+      }),
+    ),
+  );
+});
+
+it.each(['发布摘要', '删除'])(
+  '%s 发生 409 时显示后端的具体错误',
+  async (action) => {
+    await mount(undefined, { articles: true });
+    await vi.waitFor(() => expect(pane()?.textContent).toContain('文章1'));
+    const detail = `${action}冲突，已存在分享记录`;
+    const error = vi.spyOn(message, 'error');
+    await click(action);
+    const confirm = await vi.waitFor(() => {
+      const label = action === '发布摘要' ? '发布' : '删除';
+      const button = [
+        ...document.querySelectorAll<HTMLButtonElement>(
+          '.ant-modal-confirm-btns button',
+        ),
+      ].find((node) => node.textContent?.replaceAll(/\s+/gu, '') === label);
+      if (!button) throw new Error('等待二次确认');
+      return button;
+    });
+    request.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 409, data: { detail } },
+    });
+    confirm.click();
+    await vi.waitFor(() => expect(error).toHaveBeenCalledWith(detail));
+    expect(request.mock.calls.filter(([c]) => c.method)).toHaveLength(1);
+  },
+);
 
 it('订阅说明与签到规则可见，商品选择限定同机器人、在售、未绑定服务的订阅商品', async () => {
   await mount();
