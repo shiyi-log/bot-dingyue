@@ -66,7 +66,7 @@ class _DeliveryHealth:
 
 
 class Command(BaseCommand):
-    help = "投递 Telegram 私聊提醒和已绑定的冻结群广播，默认关闭网络。"
+    help = "投递 Telegram 私聊提醒和已绑定的冻结群广播。"
 
     def add_arguments(self, parser: ArgumentParser) -> None:
         parser.add_argument("--once", action="store_true", help="私聊和群组各处理一批到期任务后退出。")
@@ -83,7 +83,7 @@ class Command(BaseCommand):
             if paused == "network_disabled":
                 raise CommandError(format_runtime_event(
                     LOG_COMPONENT, "ERROR", "tron.delivery_network_disabled",
-                    "Telegram 网络访问未启用。请在运行设置中开启 Telegram Bot API。",
+                    "Telegram 网络访问未启用。请检查 Telegram Bot API 联网配置，在运行设置中核对后台任务。",
                 ))
             if paused:
                 self._event(
@@ -171,7 +171,7 @@ class Command(BaseCommand):
                             "WARNING", "tron.delivery_paused",
                             "配置已更新，本批投递已暂停。请核对运行设置和模块管理后重试。"
                             if paused == "starting" else
-                            "本批投递已暂停。请在运行设置检查 Telegram Bot API 许可。"
+                            "本批投递已暂停。请检查 Telegram Bot API 许可和运行设置中的任务状态。"
                             if paused == "network_disabled" else
                             "本批投递已暂停。请在模块管理检查机器人轮询与投递和 TRON 地址监控。",
                             lane="冻结群广播" if groups else "私聊提醒", **counts,

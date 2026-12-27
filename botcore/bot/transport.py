@@ -98,7 +98,14 @@ class TelegramTransport(Protocol):
 
     def get_updates(self, offset: int | None, timeout: int) -> list[dict[str, Any]]: ...
 
+    def is_channel_member(self, channel_id: int, user_id: int) -> bool: ...
+
     def answer_callback_query(self, callback_query_id: str) -> None: ...
+
+    def answer_inline_query(
+        self, inline_query_id: str, results: list[dict[str, Any]], *, cache_time: int = 0,
+        is_personal: bool = True,
+    ) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -137,11 +144,11 @@ class TelegramBotAPITransport:
 
         data = urllib.parse.urlencode(payload).encode()
         # 资料查询和按钮确认共用轮询线程，缩短超时以减少对消息处理的等待。
-        timeout = 10 if method in {"getMe", "answerCallbackQuery"} else 60
+        timeout = 10 if method in {"getMe", "getChatMember", "answerCallbackQuery", "answerInlineQuery"} else 60
         outbound_message = method in {"sendMessage", "copyMessage", "editMessageText"}
         if outbound_message:
             timeout = self.send_timeout
-        report_rate_limit = outbound_message or method == "getMe"
+        report_rate_limit = outbound_message or method in {"getMe", "getChatMember"}
         # 已建立的传输对象也须遵守刚保存的开关。关网发生在请求前，可安全保留待发状态。
         if not network_enabled("telegram"):
             raise TelegramNetworkDisabled("Telegram 网络访问未启用。")
@@ -174,7 +181,7 @@ class TelegramBotAPITransport:
                 raise TelegramCredentialsRejected(f"Telegram API request failed: {method}")
             if report_rate_limit and body.get("error_code") == 429:
                 raise TelegramRateLimited.from_body(body)
-            if outbound_message and body.get("error_code") in (400, 403):
+            if (outbound_message or method == "answerInlineQuery") and body.get("error_code") in (400, 403):
                 if self._unchanged_edit(method, body["error_code"], body):
                     return None
                 raise TelegramReplyRejected(body["error_code"])
@@ -255,6 +262,8 @@ class TelegramBotAPITransport:
 
         # 停用推送时仍须处理解除授权事件，避免再次开启后沿用已撤销的连接。
         allowed = ["message", "callback_query", "business_connection"]
+        if module_enabled("reading"):
+            allowed.extend(["inline_query", "chosen_inline_result", "channel_post"])
         if network_enabled("private_notice") and module_enabled("private_notices"):
             allowed.append("business_message")
         payload: dict[str, Any] = {
@@ -271,9 +280,48 @@ class TelegramBotAPITransport:
             raise ValueError("Invalid Telegram update batch")
         return updates
 
+    def is_channel_member(self, channel_id: int, user_id: int) -> bool:
+        """实时核验指定频道的读者。无法验证时抛错，由调用方暂停发放全文。"""
+        if type(channel_id) is not int or not is_valid_update_id(-channel_id) or not is_valid_update_id(user_id):
+            raise ValueError("无效的频道或用户编号。")
+        result = self._request("getChatMember", {"chat_id": channel_id, "user_id": user_id})
+        user = result.get("user") if isinstance(result, dict) else None
+        if (
+            not isinstance(user, dict) or not is_valid_update_id(user.get("id"))
+            or user["id"] != user_id or user.get("is_bot") is not False
+        ):
+            raise ValueError("无法确认频道成员身份。")
+        status = result.get("status")
+        if status in ("creator", "administrator", "member"):
+            return True
+        if status == "restricted" and type(result.get("is_member")) is bool:
+            return result["is_member"]
+        if status in ("left", "kicked"):
+            return False
+        raise ValueError("无法确认频道成员状态。")
+
     def answer_callback_query(self, callback_query_id: str) -> None:
         """确认按钮点击，让 Telegram 客户端结束等待动画。"""
         self._request("answerCallbackQuery", {"callback_query_id": callback_query_id})
+
+    def answer_inline_query(
+        self, inline_query_id: str, results: list[dict[str, Any]], *, cache_time: int = 0,
+        is_personal: bool = True,
+    ) -> None:
+        """返回只含公开摘要的内联结果。"""
+        if not isinstance(inline_query_id, str) or not inline_query_id:
+            raise ValueError("Invalid inline query identifier")
+        if type(cache_time) is not int or not 0 <= cache_time <= 86400:
+            raise ValueError("Invalid inline query cache time")
+        if not isinstance(results, list):
+            raise ValueError("Invalid inline query results")
+        # 已过期的查询会被明确拒绝，不能反复重放而挡住后续阅读回调。
+        self._request_message("answerInlineQuery", {
+            "inline_query_id": inline_query_id,
+            "results": json.dumps(results, ensure_ascii=False, separators=(",", ":")),
+            "cache_time": cache_time,
+            "is_personal": "true" if is_personal else "false",
+        })
 
     def get_me(self) -> TelegramBotIdentity:
         """查询公开身份，校验成功后将本传输的机器人 ID 更新为 Telegram 返回值。"""

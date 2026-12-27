@@ -10,7 +10,7 @@ from rest_framework.exceptions import APIException, NotFound
 
 from botcore.api.recharges import AmountField
 from botcore.api.telegram_ids import TelegramIdField
-from botcore.bot.admin_operations import lock_button_bots
+from botcore.bot.admin_operations import MAX_BUTTON_POSITION, MAX_BUTTON_ROW, lock_button_bots
 from botcore.bot.button_presets import clean_submenu, submenu_presets
 from botcore.bot.polling_status import polling_statuses
 from botcore.bot.transport import is_valid_update_id, telegram_bot_id_from_token
@@ -187,6 +187,15 @@ class TelegramBotButtonConflict(APIException):
     default_code = "button_conflict"
 
 
+class ReadingKeyboardInput(serializers.Serializer):
+    bot = serializers.IntegerField(min_value=1, max_value=2**63 - 1)
+
+    def to_internal_value(self, data):
+        if not isinstance(data, dict) or set(data) != {"bot"} or type(data["bot"]) is not int:
+            raise serializers.ValidationError({"detail": "请仅提交一个正整数机器人编号。"})
+        return super().to_internal_value(data)
+
+
 class TelegramBotButtonWriteQuery(serializers.Serializer):
     bot = serializers.IntegerField(required=False, min_value=1, max_value=2**63 - 1)
     expected_updated_at = serializers.DateTimeField(
@@ -332,13 +341,13 @@ class TelegramBotButtonSerializer(serializers.ModelSerializer):
         return instance
 
     def validate_row(self, value):
-        if not 1 <= value <= 20:
-            raise serializers.ValidationError("Row must be between 1 and 20.")
+        if not 1 <= value <= MAX_BUTTON_ROW:
+            raise serializers.ValidationError(f"Row must be between 1 and {MAX_BUTTON_ROW}.")
         return value
 
     def validate_position(self, value):
-        if not 1 <= value <= 8:
-            raise serializers.ValidationError("Position must be between 1 and 8.")
+        if not 1 <= value <= MAX_BUTTON_POSITION:
+            raise serializers.ValidationError(f"Position must be between 1 and {MAX_BUTTON_POSITION}.")
         return value
 
 

@@ -52,8 +52,8 @@ class PrivateNoticeProviderTests(TestCase):
         else:
             self.fail("投递失败应上报脱敏错误")
 
-    def test_network_requires_explicit_opt_in(self):
-        os.environ.pop("ENABLE_PRIVATE_NOTICE_NETWORK")
+    def test_explicit_network_opt_out_blocks_all_channels(self):
+        os.environ["ENABLE_PRIVATE_NOTICE_NETWORK"] = "0"
         with patch.object(providers, "bark") as bark:
             for channel in ("bark", "pushplus", "email", "webhook"):
                 self.assert_error(channel, TOKEN, "disabled")

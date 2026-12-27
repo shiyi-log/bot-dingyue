@@ -52,6 +52,18 @@ class WorkerPlanTests(TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, OFFLINE))
 
+    def test_empty_environment_offline_and_explicit_loopback_permissions(self):
+        with patch.dict(os.environ, {}, clear=True), patch.object(supervisor, "pending_url", return_value=""):
+            self.assertEqual(supervisor.worker_commands(), set())
+            self.assertEqual(supervisor.worker_commands(local_launcher=True, loopback_web=True), set())
+            os.environ.update({key: "1" for key in OFFLINE})
+            expected = TELEGRAM | TRON | {BARK, NOTICE, FROZEN}
+            self.assertEqual(supervisor.worker_commands(), expected)
+            self.assertEqual(supervisor.worker_commands(local_launcher=True, loopback_web=True), expected)
+            self.assertEqual(supervisor.worker_commands(local_launcher=True), expected - TELEGRAM)
+            NetworkSwitch.objects.create(key="telegram", enabled=False)
+            self.assertEqual(supervisor.worker_commands(local_launcher=True, loopback_web=True), expected - TELEGRAM)
+
     def test_database_permission_takes_precedence_and_launches_all_required_consumers(self):
         self.assertEqual(supervisor.worker_commands(), set())
         self.assertEqual(supervisor.worker_commands(local_launcher=True, loopback_web=True), set())
@@ -71,6 +83,10 @@ class WorkerPlanTests(TestCase):
             self.assertEqual(supervisor.worker_commands(local_launcher=True), set())
             self.assertEqual(supervisor.worker_commands(local_launcher=True, with_bot=True),
                              {"run_bot", "process_private_messages"})
+            self.assertEqual(supervisor.worker_commands(local_launcher=True, loopback_web=True), TELEGRAM)
+            self.assertEqual(supervisor.worker_commands(
+                local_launcher=True, loopback_web=True, with_bot=True,
+            ), {"run_bot", "process_private_messages"})
             self.assertEqual(supervisor.worker_commands(
                 local_launcher=True, loopback_web=True, with_tron_notifications=True,
             ), {"deliver_tron_notifications"})

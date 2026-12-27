@@ -18,7 +18,7 @@ from botcore.bot.button_copy import with_callback_text
 from botcore.bot.button_layout import keyboard_parent, menu_path, private_module_entries
 from botcore.bot.button_navigation import attach_children, go_back
 from botcore.bot.button_presets import (
-    MONITOR_SHORTCUTS, PRICE_888_SHORTCUTS, button_enabled, render_submenu, submenu_action_enabled,
+    MONITOR_SHORTCUTS, PRICE_888_SHORTCUTS, READING_BUTTONS, button_enabled, render_submenu, submenu_action_enabled,
 )
 from botcore.bot.commerce_menu import ShopCallback, parse_shop_callback, shop_menu_reply
 from botcore.bot.commerce_navigation import MISSING_IDENTITY
@@ -255,7 +255,9 @@ def _submenu_action(callback: ButtonCallback) -> str | None:
     if callback.confirmation:
         return "confirm"
     if callback.shop_action:
-        if callback.shop_action.action in {"products", "pick", "quote", "commit", "subs", "renew", "plan"}:
+        if callback.shop_action.action in {
+            "products", "pick", "quote", "commit", "subs", "renew", "plan", "read", "readplan",
+        }:
             return "products"
         if callback.shop_action.action in {"orders", "recharges"}:
             return callback.shop_action.action
@@ -364,6 +366,7 @@ def match_keyboard_button(message: MessageUpdate, bot: TelegramBot) -> TelegramB
 
 def keyboard_button_replies(
     message: MessageUpdate, bot: TelegramBot, telegram_bot_id: int, button: TelegramBotButton | None,
+    *, reader: TelegramUser | None = None,
 ) -> list[Reply] | None:
     """在有效私聊中执行底部键盘动作。"""
     text = _keyboard_text(message)
@@ -396,14 +399,14 @@ def keyboard_button_replies(
     ):
         return _reply(user_id, "这个按钮已失效。发送 /start 获取当前菜单。")
     if button.module:
-        replies = _module_action_replies(button, message.sender, message.chat, telegram_bot_id)
+        replies = _module_action_replies(button, message.sender, message.chat, telegram_bot_id, reader=reader)
         return attach_children(button, replies, private_chat=True)
     return _reply(user_id, button.url, entry=button)
 
 
 def _module_action_replies(
     button: TelegramBotButton, sender: dict[str, Any], chat: dict[str, Any], telegram_bot_id: int,
-    callback: ButtonCallback | None = None,
+    callback: ButtonCallback | None = None, *, reader: TelegramUser | None = None,
 ) -> list[Reply]:
     source = button.bot
     chat_id = chat["id"]
@@ -430,6 +433,15 @@ def _module_action_replies(
 
     if not private_chat:
         return _reply(chat_id, "请在机器人私聊中使用此功能。")
+    if button.module in READING_BUTTONS:
+        from botcore.reading.menu import reading_menu
+
+        # 键盘入口必须带有更新回执中捕获的本人记录，消息按钮则使用真实回调发送人。
+        if callback is not None:
+            reader = TelegramUser.objects.filter(telegram_id=chat_id).first()
+        if reader is None or reader.telegram_id != chat_id or not identified:
+            return _reply(chat_id, "请先在机器人私聊中发送 /start，然后重新点击按钮。")
+        return [with_callback_text(button, reading_menu(source, telegram_bot_id, reader, button.module))]
     if button.module == TelegramBotButton.Module.NOTIFICATIONS:
         from botcore.private_notices.switches import switches_reply
 

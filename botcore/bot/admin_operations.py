@@ -1,12 +1,18 @@
 import re
 from collections import defaultdict, deque
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import transaction
 from django.utils.text import slugify
 
+from botcore.db_retry import retry_sqlite_write
 from botcore.models import TelegramBot, TelegramBotButton, TelegramBotButtonPreset
+from botcore.modules import module_enabled
 from botcore.tron.persistence import reserve_sqlite_write
+
+
+MAX_BUTTON_ROW = 20
+MAX_BUTTON_POSITION = 8
 
 
 def lock_button_bots(*bot_ids: int) -> set[int]:
@@ -14,6 +20,57 @@ def lock_button_bots(*bot_ids: int) -> set[int]:
     bots = TelegramBot.objects.filter(pk__in=bot_ids).order_by("pk")
     reserve_sqlite_write(bots, "updated_at")
     return set(bots.select_for_update().values_list("pk", flat=True))
+
+
+def _reading_slots(occupied: set[tuple[int, int]], count: int) -> list[tuple[int, int]]:
+    """优先在最后一行下方每行添加两个按钮；末尾不足时，依次利用空行和空位。"""
+    used_rows = {row for row, _ in occupied}
+    last = max(used_rows, default=0)
+    rows = range(1, MAX_BUTTON_ROW + 1)
+    empty = [row for row in rows if row not in used_rows]
+    if len(empty) * 2 >= count:
+        trailing = [row for row in empty if row > last]
+        selected = trailing if len(trailing) * 2 >= count else empty
+        return [(row, col) for row in selected for col in (1, 2)][:count]
+    slots = [(row, col) for row in rows for col in range(1, MAX_BUTTON_POSITION + 1) if (row, col) not in occupied]
+    if len(slots) < count:
+        raise ValidationError("一级底部键盘空位不足，请先调整布局或移走按钮。")
+    return slots[:count]
+
+
+@retry_sqlite_write
+@transaction.atomic
+def add_reading_keyboard(bot_id: int) -> tuple[int, int]:
+    """只在用户主动添加时补齐底部功能，已停用、改名或移至子菜单的配置均保留。"""
+    from botcore.bot.button_presets import READING_BUTTONS
+
+    if not lock_button_bots(bot_id):
+        raise TelegramBot.DoesNotExist
+    if not module_enabled("reading"):
+        raise PermissionDenied("请先在模块管理中开启 Telegram 限时阅读及其依赖。")
+    keyboard = TelegramBotButton.objects.filter(bot_id=bot_id, placement=TelegramBotButton.Placement.KEYBOARD)
+    existing = set(keyboard.filter(module__in=READING_BUTTONS).values_list("module", flat=True))
+    missing = [module for module in READING_BUTTONS if module not in existing]
+    if not missing:
+        return 0, len(existing)
+    conflict = keyboard.filter(
+        enabled=True, text__in=[module.label for module in missing],
+    ).values_list("text", flat=True).first()
+    if conflict:
+        raise ValidationError(f"底部键盘已有「{conflict}」，请先改名或逐个添加阅读按钮。")
+    occupied = set(keyboard.filter(parent=None).values_list("row", "position"))
+    slots = _reading_slots(occupied, len(missing))
+    additions = [
+        TelegramBotButton(
+            bot_id=bot_id, placement=TelegramBotButton.Placement.KEYBOARD, module=module, text=module.label,
+            row=row, position=position,
+        )
+        for module, (row, position) in zip(missing, slots, strict=True)
+    ]
+    for button in additions:
+        button.clean()
+    TelegramBotButton.objects.bulk_create(additions)
+    return len(additions), len(existing)
 
 
 @transaction.atomic

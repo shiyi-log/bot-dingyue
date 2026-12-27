@@ -3,6 +3,8 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from pathlib import Path
+from runpy import run_path
 from threading import Barrier, Event
 from unittest.mock import Mock, patch
 from uuid import uuid4
@@ -32,6 +34,69 @@ ENV = {f"ENABLE_{key.upper()}_NETWORK": "0" for key in NETWORKS}
 
 def item(data, key, section="networks"):
     return next(row for row in data[section] if row["key"] == key)
+
+
+class NetworkDefaultTests(TestCase):
+    def setUp(self):
+        # 用合成启动环境验证缺省值，不读取开发库连接或本机 .env。
+        self.enterContext(patch.dict(os.environ, {
+            "PYTHON_DOTENV_DISABLED": "1", "SECRET_KEY": "synthetic-network-test",
+            "CONFIG_ENCRYPTION_KEY": "synthetic-network-test-key",
+        }, clear=True))
+
+    def startup_flags(self):
+        # 光帆和 +888 在 Django 启动时取值，其他开关在读取许可时取值。
+        config = run_path(str(Path(__file__).resolve().parents[2] / "config" / "settings.py"))
+        return override_settings(
+            ENABLE_AWS_LIGHTSAIL_NETWORK=config["ENABLE_AWS_LIGHTSAIL_NETWORK"],
+            ENABLE_PRICE_888_NETWORK=config["ENABLE_PRICE_888_NETWORK"],
+        )
+
+    def test_empty_environment_defaults_off_and_saved_off_overrides_explicit_enable(self):
+        with self.startup_flags():
+            self.assertEqual(network_snapshot(), {key: (False, 0) for key in NETWORKS})
+            self.assertFalse(module_enabled(ACCOUNT_LOGIN_MODULE))
+        with patch.dict(os.environ, {key: "1" for key in ENV}), self.startup_flags():
+            self.assertEqual(network_snapshot(), {key: (True, 0) for key in NETWORKS})
+            self.assertTrue(module_enabled(ACCOUNT_LOGIN_MODULE))
+            self.assertFalse(NetworkSwitch.objects.exists())
+            for key in NETWORKS:
+                self.assertTrue(lock_network(key), key)
+            self.assertEqual(network_snapshot(), {key: (True, 0) for key in NETWORKS})
+            NetworkSwitch.objects.update(enabled=False, version=1)
+            self.assertEqual(network_snapshot(), {key: (False, 1) for key in NETWORKS})
+            for key in NETWORKS:
+                self.assertFalse(network_enabled(key), key)
+                self.assertFalse(lock_network(key), key)
+            # 手动登录和后台账号网络只共享初始值，保存后相互独立。
+            self.assertTrue(module_enabled(ACCOUNT_LOGIN_MODULE))
+            self.assertTrue(set_module(ACCOUNT_LOGIN_MODULE, enabled=False, version=0))
+            self.assertFalse(module_enabled(ACCOUNT_LOGIN_MODULE))
+
+    def test_explicit_off_and_legacy_quote_inheritance(self):
+        with patch.dict(os.environ, ENV), self.startup_flags():
+            self.assertEqual(network_snapshot(), {key: (False, 0) for key in NETWORKS})
+            self.assertFalse(module_enabled(ACCOUNT_LOGIN_MODULE))
+        with patch.dict(os.environ, ENABLE_TELEGRAM_NETWORK="0", ENABLE_TELEGRAM_ACCOUNT_NETWORK="1"), self.startup_flags():
+            self.assertFalse(network_enabled("usdt_price"))
+            self.assertFalse(network_enabled("price_888"))
+            self.assertTrue(network_enabled("telegram_account"))
+        with patch.dict(
+            os.environ, ENABLE_TELEGRAM_NETWORK="0", ENABLE_USDT_PRICE_NETWORK="1", ENABLE_PRICE_888_NETWORK="1",
+        ), self.startup_flags():
+            self.assertTrue(network_enabled("usdt_price"))
+            self.assertTrue(network_enabled("price_888"))
+
+    def test_database_failure_cannot_fall_back_to_online_defaults(self):
+        with patch.dict(os.environ, {key: "1" for key in ENV}), self.startup_flags(), patch.object(
+            NetworkSwitch.objects, "filter", side_effect=DatabaseError,
+        ):
+            for key in NETWORKS:
+                self.assertFalse(network_enabled(key), key)
+                with self.assertRaises(DatabaseError):
+                    network_enabled_strict(key)
+            with self.assertRaises(DatabaseError):
+                network_snapshot()
 
 
 @override_settings(BOT_BACKOFFICE_REQUIRE_AUTH=True, ENABLE_AWS_LIGHTSAIL_NETWORK=False, ENABLE_PRICE_888_NETWORK=False)

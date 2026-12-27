@@ -43,8 +43,14 @@ PRICE_888_SHORTCUTS = {
 }
 PRICE_888_PRESETS = _preset(("floor", "📊 地板价"), ("rate", "💱 汇率"), ("mine", "📋 我的监控"))
 
+READING_BUTTONS = (
+    TelegramBotButton.Module.CHECKIN, TelegramBotButton.Module.POINTS,
+    TelegramBotButton.Module.REDEEM, TelegramBotButton.Module.SUBSCRIBE,
+)
+
 # 直达按钮按实际功能归属。独立行情和 Bark 入口不依赖地址监控。
 _BUTTON_MODULES = {
+    **{module: ("reading",) for module in READING_BUTTONS},
     **{module: ("tron",) for module in MONITOR_SHORTCUTS},
     **{module: ("price_888",) for module in PRICE_888_SHORTCUTS},
     "tron_monitor": ("tron",), "tron_price_888": ("price_888",), "tron_bark": ("bark",),

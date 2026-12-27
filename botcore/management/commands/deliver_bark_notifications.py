@@ -38,7 +38,7 @@ class Command(BaseCommand):
         if not network_enabled("bark"):
             if local_launcher:
                 return
-            raise CommandError("Bark 推送未启用。请在后台运行设置中开启 Bark 网络。")
+            raise CommandError("Bark 推送未启用。请核对 Bark 联网许可和后台运行设置中的任务状态。")
         self.output_lock = threading.Lock()
         stop = threading.Event()
         handlers = {}

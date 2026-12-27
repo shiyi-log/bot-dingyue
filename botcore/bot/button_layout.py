@@ -5,11 +5,12 @@ from __future__ import annotations
 from collections.abc import Iterator
 from typing import Any
 
-from botcore.bot.button_presets import MONITOR_SHORTCUTS, PRICE_888_SHORTCUTS, button_enabled
+from botcore.bot.button_presets import MONITOR_SHORTCUTS, PRICE_888_SHORTCUTS, READING_BUTTONS, button_enabled
 from botcore.models import TelegramBot, TelegramBotButton
 
 
 _PRIVATE_MODULES = {
+    *READING_BUTTONS,
     *MONITOR_SHORTCUTS,
     *PRICE_888_SHORTCUTS,
     TelegramBotButton.Module.NOTIFICATIONS,

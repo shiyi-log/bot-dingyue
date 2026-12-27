@@ -38,7 +38,7 @@ _GROUP_CAPABILITIES = {
 }
 _ADMIN_CAPABILITIES = _OPERATOR_CAPABILITIES | {
     "bots.manage", "accounts.manage", "tron.manage", "logs.manage", "settings.manage",
-    "support.manage", "deployment.manage",
+    "support.manage", "deployment.manage", "reading.read", "reading.manage",
 }
 # 本机调试允许查单、标记进度与管理商品，交付、审核和收款配置仍要求具名员工身份。
 _ORDER_CAPABILITIES = frozenset({

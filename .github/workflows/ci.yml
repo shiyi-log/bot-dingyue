@@ -70,24 +70,41 @@ jobs:
   mysql:
     name: Django MySQL 8.4 checks
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 全套回归包含多次旧库结构的迁移与还原，托管运行器曾在 25 分钟时被中断。
+    timeout-minutes: 45
     env:
       DATABASE_URL: mysql://bot:ci-bot-password@127.0.0.1:3306/bot
-    services:
-      mysql:
-        # 使用 Docker 官方镜像在 ECR Public 的副本，固定与 Docker Hub 相同的清单摘要。
-        image: public.ecr.aws/docker/library/mysql:8.4@sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac
+    steps:
+      - name: Start isolated MySQL 8.4
+        id: mysql
+        shell: bash
         env:
           MYSQL_ROOT_PASSWORD: ci-root-password
           MYSQL_DATABASE: bot
           MYSQL_USER: bot
           MYSQL_PASSWORD: ci-bot-password
-        ports:
-          - 3306:3306
-        options: >-
-          --health-cmd="mysqladmin ping --host=127.0.0.1 --protocol=tcp --silent"
-          --health-interval=5s --health-timeout=3s --health-retries=20
-    steps:
+        run: |
+          set -euo pipefail
+          # 两个官方来源固定同一清单。只在拉取失败时换源，启动或测试失败必须直接报错。
+          digest=sha256:2eefa37102820b382a2655dd5f0d3c237dc9e7101881cf8606f0552b134676ac
+          image="docker.io/library/mysql:8.4@$digest"
+          if ! docker pull "$image"; then
+            image="public.ecr.aws/docker/library/mysql:8.4@$digest"
+            docker pull "$image"
+          fi
+          cid=$(docker run --detach --pull=never --publish 127.0.0.1:3306:3306 \
+            --env MYSQL_ROOT_PASSWORD --env MYSQL_DATABASE --env MYSQL_USER --env MYSQL_PASSWORD \
+            --tmpfs /var/lib/mysql:rw,nosuid,size=1536m "$image")
+          echo "container=$cid" >> "$GITHUB_OUTPUT"
+          for _ in {1..60}; do
+            if docker exec "$cid" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql -h127.0.0.1 -ubot bot -e "SELECT 1"' >/dev/null 2>&1; then
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "::error::MySQL failed to start"
+          exit 1
+
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,7 +129,7 @@ jobs:
 
       - name: Grant access to the temporary Django test database
         env:
-          MYSQL_SERVICE_ID: ${{ job.services.mysql.id }}
+          MYSQL_SERVICE_ID: ${{ steps.mysql.outputs.container }}
         run: >-
           docker exec "$MYSQL_SERVICE_ID" sh -c
           'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" mysql -uroot -e "GRANT ALL ON test_bot.* TO bot;"'
@@ -122,6 +139,12 @@ jobs:
           uv run --no-sync python manage.py migrate --noinput
           uv run --no-sync python manage.py check --database default
           uv run --no-sync python manage.py test botcore.tests --noinput
+
+      - name: Remove temporary MySQL container
+        if: always() && steps.mysql.outputs.container != ''
+        env:
+          MYSQL_SERVICE_ID: ${{ steps.mysql.outputs.container }}
+        run: docker rm --force --volumes "$MYSQL_SERVICE_ID"
 
   frontend:
     name: Vben typecheck and build

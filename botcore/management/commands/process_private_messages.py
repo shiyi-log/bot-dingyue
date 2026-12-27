@@ -53,7 +53,7 @@ def _require_network() -> None:
         if not network_enabled_strict("telegram"):
             raise CommandError(format_runtime_event(
                 LOG_COMPONENT, "ERROR", "support.network_disabled",
-                "Telegram 网络访问未启用。请在运行设置中开启 Telegram Bot API。",
+                "Telegram 网络访问未启用。请检查 Telegram Bot API 联网配置，在运行设置中核对后台任务。",
             ))
     except DatabaseError:
         raise CommandError("暂时无法读取网络许可，请检查数据库连接并重试。") from None
@@ -76,7 +76,7 @@ def _delivery(lane: str) -> Callable[..., dict[str, int]]:
 
 
 class Command(BaseCommand):
-    help = "处理 Telegram 私聊、群发、查询、商城到账、价格提醒及订阅提醒、核验与管理群通知（默认禁用网络）。"
+    help = "处理 Telegram 私聊、群发、查询、商城到账、价格提醒及订阅提醒、核验与管理群通知。"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -188,7 +188,7 @@ class Command(BaseCommand):
                     if not lanes:
                         self._event(
                             "WARNING", "support.worker_paused",
-                            "私聊任务已暂停，请在运行设置和模块管理核对 Telegram 许可及队列开关。",
+                            "私聊任务已暂停，请核对 Telegram 许可及模块管理中的队列开关。",
                         )
                         break
                     # 停用时工作线程自行结束当前批次。重开须先回收旧线程，不能并发接管。
@@ -376,7 +376,7 @@ class Command(BaseCommand):
                 "WARNING", "support.batch_paused",
                 "配置已更新，当前队列已暂停。请核对运行设置和模块管理后重试。"
                 if pause_reason == "starting" else
-                "当前队列已暂停。请在运行设置检查 Telegram Bot API 许可。"
+                "当前队列已暂停。请检查 Telegram Bot API 许可和运行设置中的任务状态。"
                 if pause_reason == "network_disabled" else
                 "当前队列已暂停。请在模块管理检查机器人轮询与投递及该队列的业务模块。",
                 lane=lane, duration_ms=elapsed_ms(started), **counts,
