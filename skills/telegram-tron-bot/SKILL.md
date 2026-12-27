@@ -11,7 +11,7 @@ Work from the repository root. Keep Django at the root and Vben under `frontend/
 
 1. Read `README.md`, `docs/development-standards.md`, `docs/backend-api.md`, `CHANGELOG.md`, and `git status --short` before editing. Check `docs/refactor-plan.md` before extending a listed workflow.
 2. Preserve the API contract. Update backend serializers, `docs/backend-api.md`, frontend types, and callers together when a contract changes.
-3. Keep Telegram and TRON network access fail-closed. Unit tests must use fake transports/providers. Encrypt bot tokens at rest with the project encryption helper. Never put real bot tokens or TRON API keys in source, logs, fixtures, API responses, or commits.
+3. Default the full `run.py` and Compose launchers to online and standalone commands to offline. Honor saved choices and explicit opt-outs. Keep network access fail-closed on configuration read errors. Unit tests must use fake transports/providers. Encrypt bot tokens at rest with the project encryption helper. Never put real bot tokens or TRON API keys in source, logs, fixtures, API responses, or commits.
 4. Treat Telegram IDs as 64-bit values. Persist only public update fields needed by the application.
 5. Create or refresh group membership only from normal content messages in groups and supergroups. Do not infer membership from join/service updates, private chats, channels, or anonymous `sender_chat` messages.
 6. Keep TRON polling read-only. Do not add signing, transfers, private keys, wallet authorization, or payment execution to this starter.
@@ -42,7 +42,7 @@ pnpm --filter @vben/web-antd build
 
 ## Runtime Boundaries
 
-- Run the Telegram polling supervisor from the saved network permission in 「运行设置 → 网络调用」. Before the first save it inherits the legacy environment default, then the database choice takes precedence and changes apply without restarting the container. It stays alive when idle and polls enabled bots with available tokens as their configuration changes. Use the stored token when configured and resolve the legacy environment fallback only when no stored token exists.
+- Run the Telegram polling supervisor according to the effective network permission. Use the launch mode default only when there is no environment setting or saved value. Database choices take precedence and apply without restarting the container. Check heartbeats in 「运行设置 → 后台任务」. It stays alive when idle and polls enabled bots with available tokens as their configuration changes. Use the stored token when configured and resolve the legacy environment fallback only when no stored token exists.
 - Require the effective `telegram_account_network` module and valid API ID/API Hash for manual login and session checks. The module keeps its legacy environment default until its first explicit save. Background listeners use the separate `telegram_account` permission and require user consent. Manual login alone does not authorize listening. Use fake Telethon clients in tests.
 - Keep account login state resumable across `code_sent` and `password_required`, but do not run session checks against those temporary states.
 - Keep welcome messages and URL inline buttons scoped per bot. Attach buttons only to `/start` and welcome messages.

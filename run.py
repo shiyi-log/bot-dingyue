@@ -12,16 +12,16 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "执行数据库迁移，启动 Django、Vben 和网络任务监督进程。"
-            "首次启动须先配置联网许可。监督器根据许可、模块和机器人状态调度任务。"
+            "完整启动默认联网，显式关闭的配置仍然有效。监督器根据许可、模块和机器人状态调度任务。"
         )
     )
     parser.add_argument(
         "--with-bot", action="store_true",
-        help="尚未保存 Telegram 网络开关时，本次启动轮询及私聊任务，支持非回环地址。",
+        help="尚未保存 Telegram 网络开关时，在许可开启时选择轮询及私聊任务。",
     )
     parser.add_argument(
         "--with-tron-notifications", action="store_true",
-        help="尚未保存 Telegram 网络开关时，本次启动 TRON 通知投递，包括已到期的积压提醒。",
+        help="尚未保存 Telegram 网络开关时，在许可开启时选择 TRON 通知投递，包括已到期的积压提醒。",
     )
     parser.add_argument("--debug", action="store_true", help="打印端口检查、服务进程和后台任务的调试日志。")
     options = parser.parse_args()

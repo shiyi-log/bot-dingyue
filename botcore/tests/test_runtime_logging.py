@@ -200,6 +200,7 @@ case "$3" in
     exit "${WARMUP_STATUS:-0}"
     ;;
   runserver)
+    printf 'native Django full=%s\n' "$BOT_FULL_LAUNCHER"
     printf 'native Django bind=%s\n' "$4"
     printf 'native Django settings=%s\n' "$DJANGO_SETTINGS_MODULE"
     printf 'native Django local_support=%s\n' "$BOT_LOCAL_SUPPORT_SETTINGS"
@@ -223,6 +224,7 @@ PY
     for i in {1..70}; do sleep 0.1; done
     ;;
   supervise_network_workers)
+    printf 'native worker full=%s\n' "$BOT_FULL_LAUNCHER"
     printf 'native supervisor telegram=%s account=%s tron=%s bark=%s %s\n' \
       "${ENABLE_TELEGRAM_NETWORK:-0}" "$ENABLE_TELEGRAM_ACCOUNT_NETWORK" "$ENABLE_TRON_NETWORK" "$ENABLE_BARK_NETWORK" "$*"
     trap 'touch "$CLEANUP_TRACE.supervisor-stopped"; exit' TERM
@@ -268,6 +270,8 @@ esac
         return result
 
     def _assert_supervisor(self, result, *flags, telegram="0", verbosity=1, tron="0", bark="0"):
+        self.assertIn("native Django full=1", result.stdout.splitlines())
+        self.assertIn("native worker full=1", result.stdout.splitlines())
         self.assertIn(f"native Django telegram={telegram}", result.stdout.splitlines())
         self.assertEqual(
             [line for line in result.stdout.splitlines() if line.startswith("native supervisor ")],
@@ -288,7 +292,7 @@ esac
         self.assertIn("native Django settings=config.settings", result.stdout)
         self.assertIn("native Vite proxy=http://127.0.0.1:2002", result.stdout)
         self.assertIn("--port 2000", result.stdout)
-        self._assert_supervisor(result, "--with-bot", telegram="1", verbosity=2)
+        self._assert_supervisor(result, "--with-bot", telegram="0", verbosity=2)
         self.assertIn("调试 [启动器] 网络任务监督进程已创建。", result.stderr)
         self.assertIn("信息 [启动器] Django 后端地址。 端口=2002 访问地址=http://0.0.0.0:2002/", result.stdout)
         self.assertIn("错误 [启动器] 服务进程异常退出。 服务=Vite 退出码=7", result.stderr)
@@ -320,14 +324,14 @@ esac
         result = self._launch("--with-bot")
 
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
-        self._assert_supervisor(result, "--with-bot", telegram="1")
+        self._assert_supervisor(result, "--with-bot", telegram="0")
         self.assertNotIn("调试 [启动器]", result.stdout + result.stderr)
 
     def test_python_run_forwards_explicit_notification_delivery(self):
         result = self._launch("--with-tron-notifications", "--debug", through_python=True)
 
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
-        self._assert_supervisor(result, "--with-tron-notifications", telegram="1", verbosity=2)
+        self._assert_supervisor(result, "--with-tron-notifications", telegram="0", verbosity=2)
 
     def test_bark_setting_is_independent_of_telegram_and_tron(self):
         self.env["ENABLE_BARK_NETWORK"] = "1"
@@ -346,7 +350,7 @@ esac
         self.assertTrue(Path(f"{self.env['CLEANUP_TRACE']}.worker-ready").is_file())
         self.assertNotIn("orphan worker survived", result.stdout)
 
-    def test_python_run_starts_idle_supervisor_without_enabling_telegram_on_loopback(self):
+    def test_python_run_passes_full_launch_mode_without_masking_dotenv_on_loopback(self):
         del self.env["BACKEND_HOST"]
         del self.env["ENABLE_TELEGRAM_NETWORK"]
         result = self._launch(through_python=True)
@@ -378,7 +382,7 @@ esac
         result = self._launch("--with-bot", "--with-tron-notifications", "--debug", through_python=True)
 
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
-        self._assert_supervisor(result, "--with-bot", "--with-tron-notifications", telegram="1", tron="1", verbosity=2)
+        self._assert_supervisor(result, "--with-bot", "--with-tron-notifications", telegram="0", tron="1", verbosity=2)
 
     def test_cache_warmup_failure_does_not_stop_web_or_supervisor(self):
         self.env.update(ENABLE_TRON_NETWORK="1", WARMUP_STATUS="4")
