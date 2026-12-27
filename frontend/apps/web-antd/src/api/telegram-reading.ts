@@ -85,12 +85,15 @@ export interface TelegramReadingPointEntry {
 
 export interface TelegramReadingGrantPayload {
   duration_minutes: number;
+  request_id: string;
   user: number;
 }
 
 export interface TelegramReadingGrantResult {
   channel: number;
   expires_at: string;
+  replayed: boolean;
+  request_id: string;
   user: number;
 }
 
@@ -156,7 +159,7 @@ export function grantTelegramReadingArticleApi(
   return requestBotApi<TelegramReadingGrantResult>(
     `${articlePath}${id}/grant/`,
     { data: payload, method: 'POST' },
-    ['user', 'duration_minutes', 'non_field_errors'],
+    ['user', 'duration_minutes', 'request_id', 'non_field_errors'],
   );
 }
 

@@ -69,6 +69,16 @@ def _article(article_id: int, bot: TelegramBot | int) -> TelegramReadingArticle 
     ).first()
 
 
+def _bound_article(article_id: int, bot: TelegramBot, telegram_bot_id: int) -> TelegramReadingArticle | None:
+    """轮询进程可能还持有换绑前的对象，传输身份必须同时匹配当前数据库记录。"""
+    if not is_valid_update_id(telegram_bot_id) or bot.telegram_id != telegram_bot_id:
+        return None
+    article = _article(article_id, bot)
+    if not article or not article.bot.enabled or article.bot.telegram_id != telegram_bot_id:
+        return None
+    return article
+
+
 def article_reply_markup(article: TelegramReadingArticle) -> dict[str, Any]:
     """公开卡片只带摘要和两个动作，不把全文写回频道消息。"""
     return {
@@ -164,10 +174,12 @@ def record_chosen_inline_result(
         or not is_valid_update_id(int(article_part)) or target_type not in SHARE_CHAT_TYPES
     ):
         return None
-    article = _article(int(article_part), bot)
+    article = _bound_article(int(article_part), bot, telegram_bot_id)
     if article is None:
         return None
-    card = TelegramReadingShareCard.objects.filter(bot=bot, inline_message_id=inline_message_id).first()
+    card = TelegramReadingShareCard.objects.filter(
+        bot=bot, telegram_bot_id=telegram_bot_id, inline_message_id=inline_message_id,
+    ).first()
     if card is not None:
         return card
     sharer = _telegram_user(sender)
@@ -175,6 +187,7 @@ def record_chosen_inline_result(
     settings = reading_settings(bot)
     return TelegramReadingShareCard.objects.create(
         bot=bot,
+        telegram_bot_id=telegram_bot_id,
         article=article,
         result_id=result_id,
         inline_message_id=inline_message_id,
@@ -220,14 +233,17 @@ def grant_reading_access(
 
 
 def _try_reward(
-    *, callback: ReadingCallback, article: TelegramReadingArticle, bot: TelegramBot,
+    *, callback: ReadingCallback, article: TelegramReadingArticle, telegram_bot_id: int,
     clicker: TelegramUser, now: datetime,
 ) -> str | None:
     """分享回执确定分享者和业务日，首次有效点击提供目标会话，允许本人领取。"""
     if not callback.inline_message_id:
         return "missing_inline_message"
+    bot = article.bot
+    if not is_valid_update_id(telegram_bot_id) or bot.telegram_id != telegram_bot_id:
+        return "share_card_missing"
     card = TelegramReadingShareCard.objects.select_for_update().filter(
-        bot=bot, article=article, inline_message_id=callback.inline_message_id,
+        bot=bot, telegram_bot_id=telegram_bot_id, article=article, inline_message_id=callback.inline_message_id,
     ).first()
     if card is None or card.sharer_id is None or card.selected_at is None:
         return "share_card_missing"
@@ -248,8 +264,8 @@ def _try_reward(
     # 同一天换文章、换来源频道不增加同一个目标的额度。跨日点击不改变原分享的归属。
     reward_date = reading_day(card.selected_at)
     reward, created = TelegramReadingReward.objects.get_or_create(
-        bot=bot, sharer_id=card.sharer_id, target_chat_instance=callback.chat_instance,
-        reward_date=reward_date,
+        bot=bot, telegram_bot_id=telegram_bot_id, sharer_id=card.sharer_id,
+        target_chat_instance=callback.chat_instance, reward_date=reward_date,
         defaults={
             "channel": article.channel, "clicker": clicker, "card": card, "minutes": settings.reward_minutes,
         },
@@ -353,14 +369,16 @@ def refresh_reading_reply(
 def reading_callback_replies(
     callback: ReadingCallback, bot: TelegramBot, telegram_bot_id: int, *, allow_reward: bool = True,
 ) -> list[dict[str, Any]]:
-    article = _article(callback.article_id, bot)
-    if article is None or not article.bot.enabled or not telegram_bot_id or article.bot.telegram_id != telegram_bot_id:
+    article = _bound_article(callback.article_id, bot, telegram_bot_id)
+    if article is None:
         return [{"chat_id": callback.sender_id, "text": "这篇文章已下线。", "reply_markup": None}]
     clicker = _telegram_user(callback.sender)
     now = timezone.now()
     failure = None
     if allow_reward:
-        failure = _try_reward(callback=callback, article=article, bot=bot, clicker=clicker, now=now)
+        failure = _try_reward(
+            callback=callback, article=article, telegram_bot_id=telegram_bot_id, clicker=clicker, now=now,
+        )
     if article.tier == TelegramReadingArticle.Tier.FREE or has_reading_access(
         bot=bot, telegram_bot_id=telegram_bot_id, article=article, user=clicker, now=now,
     ):

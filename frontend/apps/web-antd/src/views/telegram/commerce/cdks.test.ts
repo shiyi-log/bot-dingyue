@@ -4,6 +4,7 @@ import type { CommerceProduct } from '#/api/commerce-products';
 import { createApp, nextTick, shallowRef } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
 
+import { message } from 'ant-design-vue';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 
 import Cdks from './cdks.vue';
@@ -178,6 +179,7 @@ beforeEach(() => {
 afterEach(() => {
   unmount?.();
   unmount = undefined;
+  vi.restoreAllMocks();
   request.mockReset();
   sessionStorage.clear();
   document.body.replaceChildren();
@@ -332,6 +334,73 @@ it('作废仅可用于未兑换的码，确认后按当前机器人重新读取'
     method: 'POST',
     url: path + recharge.id + '/revoke/',
   });
+});
+
+it.each(['充值码', '其他商品'])(
+  '商品码作废等待期间切换到%s，按原码核验并刷新当前筛选',
+  async (target) => {
+    const success = vi.spyOn(message, 'success');
+    const other = { ...product, id: 8, name: '季度订阅' };
+    const active: CommerceCdkCode = {
+      ...redeemed,
+      redeemed_at: null,
+      status: 'active',
+    };
+    let finish!: () => void;
+    const revoke = new Promise<{ data: CommerceCdkCode }>((resolve) => {
+      finish = () => resolve({ data: { ...active, status: 'revoked' } });
+    });
+    const original = request.getMockImplementation()!;
+    request.mockImplementation((config) => {
+      if (config.url === productPath) return page([product, other]);
+      if (config.url === productPath + '8/') return { data: other };
+      if (config.url === path && config.params.product === product.id)
+        return page([active]);
+      if (config.url === path + active.id + '/revoke/') return revoke;
+      return original(config);
+    });
+    await mount();
+    await vi.waitFor(() => expect(body()).toContain('AAA111'));
+    await choose('选择商品', '月度订阅 · #7');
+    await vi.waitFor(() => expect(body()).not.toContain('AAA111'));
+    await click('作废');
+    await click('确认作废');
+    expect(writes()[0]?.[0].url).toBe(path + active.id + '/revoke/');
+
+    await (target === '充值码'
+      ? choose('卡密类型', '充值码')
+      : choose('选择商品', '季度订阅 · #8'));
+    const filter =
+      target === '充值码'
+        ? { kind: 'recharge' }
+        : { kind: 'product', product: other.id };
+    await vi.waitFor(() =>
+      expect(reads().at(-1)?.[0].params).toMatchObject(filter),
+    );
+    const before = reads().length;
+    finish();
+    await vi.waitFor(() => expect(reads()).toHaveLength(before + 1));
+    expect(body()).not.toContain('作废结果与所选兑换码不一致');
+    expect(success).toHaveBeenCalledWith('兑换码已作废');
+    expect(reads().at(-1)?.[0].params).toMatchObject(filter);
+    expect(body()).not.toContain('BBB222');
+    expect(writes()).toHaveLength(1);
+  },
+);
+
+it('作废响应的机器人不符时仍然报告异常', async () => {
+  const original = request.getMockImplementation()!;
+  request.mockImplementation((config) =>
+    config.url === path + recharge.id + '/revoke/'
+      ? { data: { ...recharge, bot: 43, status: 'revoked' } }
+      : original(config),
+  );
+  await mount();
+  await click('作废');
+  await click('确认作废');
+  await vi.waitFor(() =>
+    expect(body()).toContain('作废结果与所选兑换码不一致'),
+  );
 });
 
 it('商品选择绑定列表和发码目标，生成后仅在一次性弹窗显示明文', async () => {

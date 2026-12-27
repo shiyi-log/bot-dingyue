@@ -468,7 +468,7 @@ class TronCommandLoggingTests(DjangoTestCase):
     @patch("botcore.management.commands.scan_tron_blocks.local_database_process_lock")
     def test_local_scanner_reports_disabled_without_opening_network_or_lock(self, lock, configure):
         self._set_scanner_output(False)
-        for env in ({"ENABLE_TRON_NETWORK": ""}, {"ENABLE_TRON_NETWORK": "0"}):
+        for env in ({}, {"ENABLE_TRON_NETWORK": ""}, {"ENABLE_TRON_NETWORK": "0"}):
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
                 stdout = StringIO()
                 call_command("scan_tron_blocks", "--local-launcher", stdout=stdout)

@@ -198,7 +198,6 @@ if ((WITH_TRON_NOTIFICATIONS)); then worker_options+=(--with-tron-notifications)
 runtime_log INFO launcher.supervisor_starting '正在启动网络任务监督进程，按联网许可和模块配置调度。'
 # 监督器独占启动组。各业务命令由监督器另建进程组，监督器意外退出时由组长负责清理。
 set -m
-DJANGO_SETTINGS_MODULE="${DJANGO_SETTINGS_MODULE:-config.settings}" \
 "${PYTHON[@]}" -u manage.py supervise_network_workers "${worker_options[@]}" &
 network_pid=$!
 set +m

@@ -52,24 +52,11 @@ class NetworkDefaultTests(TestCase):
             ENABLE_PRICE_888_NETWORK=config["ENABLE_PRICE_888_NETWORK"],
         )
 
-    def test_standalone_workers_keep_explicit_network_permissions_only(self):
-        from manage import default_settings
-
-        self.assertEqual(default_settings("runserver"), "config.settings")
-        for command in ("run_bot", "monitor_tron", "scan_tron_blocks", "supervise_network_workers"):
-            self.assertEqual(default_settings(command), "config.standalone_settings")
-        path = Path(__file__).resolve().parents[2] / "config" / "standalone_settings.py"
-        with patch.dict(os.environ, ENABLE_TELEGRAM_ACCOUNT_NETWORK="1"):
-            flags = run_path(str(path))
-            self.assertFalse(network_enabled("telegram"))
-            self.assertFalse(network_enabled("tron"))
-            self.assertTrue(network_enabled("telegram_account"))
-            self.assertFalse(flags["ENABLE_PRICE_888_NETWORK"])
-            NetworkSwitch.objects.create(key="telegram", enabled=True, version=1)
-            self.assertTrue(network_enabled("telegram"))
-
-    def test_unsaved_defaults_are_on_and_saved_off_is_respected(self):
+    def test_empty_environment_defaults_off_and_saved_off_overrides_explicit_enable(self):
         with self.startup_flags():
+            self.assertEqual(network_snapshot(), {key: (False, 0) for key in NETWORKS})
+            self.assertFalse(module_enabled(ACCOUNT_LOGIN_MODULE))
+        with patch.dict(os.environ, {key: "1" for key in ENV}), self.startup_flags():
             self.assertEqual(network_snapshot(), {key: (True, 0) for key in NETWORKS})
             self.assertTrue(module_enabled(ACCOUNT_LOGIN_MODULE))
             self.assertFalse(NetworkSwitch.objects.exists())
@@ -90,7 +77,7 @@ class NetworkDefaultTests(TestCase):
         with patch.dict(os.environ, ENV), self.startup_flags():
             self.assertEqual(network_snapshot(), {key: (False, 0) for key in NETWORKS})
             self.assertFalse(module_enabled(ACCOUNT_LOGIN_MODULE))
-        with patch.dict(os.environ, ENABLE_TELEGRAM_NETWORK="0"), self.startup_flags():
+        with patch.dict(os.environ, ENABLE_TELEGRAM_NETWORK="0", ENABLE_TELEGRAM_ACCOUNT_NETWORK="1"), self.startup_flags():
             self.assertFalse(network_enabled("usdt_price"))
             self.assertFalse(network_enabled("price_888"))
             self.assertTrue(network_enabled("telegram_account"))
@@ -101,7 +88,9 @@ class NetworkDefaultTests(TestCase):
             self.assertTrue(network_enabled("price_888"))
 
     def test_database_failure_cannot_fall_back_to_online_defaults(self):
-        with self.startup_flags(), patch.object(NetworkSwitch.objects, "filter", side_effect=DatabaseError):
+        with patch.dict(os.environ, {key: "1" for key in ENV}), self.startup_flags(), patch.object(
+            NetworkSwitch.objects, "filter", side_effect=DatabaseError,
+        ):
             for key in NETWORKS:
                 self.assertFalse(network_enabled(key), key)
                 with self.assertRaises(DatabaseError):

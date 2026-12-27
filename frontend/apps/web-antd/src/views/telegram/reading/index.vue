@@ -1,11 +1,13 @@
 <script setup lang="ts">
-import type { TableColumnsType } from 'ant-design-vue';
+import type { TableColumnsType, TablePaginationConfig } from 'ant-design-vue';
 
+import type { DrfPaginatedResponse, PaginatedQuery } from '#/api/pagination';
 import type { TelegramBot } from '#/api/telegram-bots';
 import type { TelegramGroup } from '#/api/telegram-directory';
 import type {
   TelegramReadingArticle,
   TelegramReadingArticlePayload,
+  TelegramReadingReward,
   TelegramReadingSettings,
   TelegramReadingTier,
 } from '#/api/telegram-reading';
@@ -30,7 +32,7 @@ import {
 } from 'ant-design-vue';
 import dayjs from 'dayjs';
 
-import { botApiErrorMessage } from '#/api/bot-api-error';
+import { BotApiError, botApiErrorMessage } from '#/api/bot-api-error';
 import { getTelegramBotApi, getTelegramBotsApi } from '#/api/telegram-bots';
 import {
   getTelegramGroupApi,
@@ -49,9 +51,11 @@ import {
 } from '#/api/telegram-reading';
 import { useAuthStore } from '#/store';
 
+import { createRequestId } from '../commerce/commerce-request-id';
 import ManagementPage from '../components/management-page.vue';
 import EntitySelect from '../entity-select.vue';
 import { useEntityOptions } from '../use-entity-options';
+import { useLatestList } from '../use-latest-list';
 import PaidProductField from './paid-product-field.vue';
 import PointsLedger from './points-ledger.vue';
 
@@ -133,13 +137,12 @@ const channels = reactive(
 );
 const channelId = computed(() => channels.selected?.value);
 
-const articles = shallowRef<TelegramReadingArticle[]>([]);
-const rewards = shallowRef<
-  Awaited<ReturnType<typeof getTelegramReadingRewardsApi>>['results']
->([]);
-const articleCount = shallowRef(0);
-const rewardCount = shallowRef(0);
-const loading = shallowRef(false);
+const articles = useReadingList<TelegramReadingArticle>(
+  getTelegramReadingArticlesApi,
+);
+const rewards = useReadingList<TelegramReadingReward>(
+  getTelegramReadingRewardsApi,
+);
 const settingsLoading = shallowRef(false);
 const savingSettings = shallowRef(false);
 const settings = shallowRef<TelegramReadingSettings>();
@@ -178,6 +181,19 @@ const grantOpen = shallowRef(false);
 const grantSaving = shallowRef(false);
 const grantArticle = shallowRef<TelegramReadingArticle>();
 const grantDraft = reactive({ duration_minutes: 60, user: 0 });
+// 未确认的授权按完整意图隔离。重开弹窗、换页再回来，同一组参数仍可查证原请求。
+const pendingGrants = reactive(new Map<string, string>());
+const grantKey = computed(() =>
+  JSON.stringify([
+    auth.session?.user?.id,
+    grantArticle.value?.bot,
+    grantArticle.value?.channel,
+    grantArticle.value?.id,
+    grantDraft.user,
+    grantDraft.duration_minutes,
+  ]),
+);
+const pendingGrantId = computed(() => pendingGrants.get(grantKey.value));
 
 const articleColumns: TableColumnsType<TelegramReadingArticle> = [
   { title: '标题', dataIndex: 'title', key: 'title', width: 240 },
@@ -251,41 +267,64 @@ async function loadSettings() {
   }
 }
 
-async function loadData() {
-  if (!botId.value || !allowed.value) {
-    articles.value = [];
-    rewards.value = [];
-    return;
+function useReadingList<T extends { bot: number; channel: number }>(
+  query: (
+    params: PaginatedQuery & { bot: number; channel?: number },
+    signal?: AbortSignal,
+  ) => Promise<DrfPaginatedResponse<T>>,
+) {
+  const { clear, failure, items, load, loading, pagination } = useLatestList<T>(
+    async (page, signal) => {
+      const bot = botId.value;
+      const channel = channelId.value;
+      if (!bot || !allowed.value)
+        return { count: 0, next: null, previous: null, results: [] };
+      const result = await query(
+        { ...page, bot, ...(channel ? { channel } : {}) },
+        signal,
+      );
+      if (
+        result.results.some(
+          (row) => row.bot !== bot || (channel && row.channel !== channel),
+        )
+      )
+        throw new BotApiError(
+          undefined,
+          '返回数据与当前机器人或频道不一致，请刷新重试。',
+        );
+      return result;
+    },
+    {
+      isInvalidPage: (error) =>
+        error instanceof BotApiError && error.status === 404,
+    },
+  );
+  function changePage(next: TablePaginationConfig) {
+    const size = next.pageSize ?? pagination.pageSize;
+    pagination.page = size === pagination.pageSize ? (next.current ?? 1) : 1;
+    pagination.pageSize = size;
+    void load();
   }
-  const current = request;
-  loading.value = true;
-  try {
-    const [articleResult, rewardResult] = await Promise.all([
-      getTelegramReadingArticlesApi({
-        bot: botId.value,
-        ...(channelId.value ? { channel: channelId.value } : {}),
-        page: 1,
-        page_size: 50,
-      }),
-      getTelegramReadingRewardsApi({
-        bot: botId.value,
-        ...(channelId.value ? { channel: channelId.value } : {}),
-        page: 1,
-        page_size: 50,
-      }),
-    ]);
-    if (current !== request) return;
-    articles.value = articleResult.results;
-    articleCount.value = articleResult.count;
-    rewards.value = rewardResult.results;
-    rewardCount.value = rewardResult.count;
-  } catch (error) {
-    if (current === request) {
-      message.error(formatError(error, '读取限时阅读数据失败。'));
-    }
-  } finally {
-    if (current === request) loading.value = false;
+  function reset() {
+    clear();
+    pagination.page = 1;
   }
+  return reactive({
+    changePage,
+    failure,
+    items,
+    load,
+    loading,
+    reset,
+    pagination: computed(() => ({
+      current: pagination.page,
+      pageSize: pagination.pageSize,
+      pageSizeOptions: ['20', '50', '100'],
+      total: pagination.total,
+      showSizeChanger: true,
+      hideOnSinglePage: pagination.total <= 20,
+    })),
+  });
 }
 
 function resetEditor() {
@@ -360,7 +399,8 @@ async function saveArticle() {
     }
     message.success(editing ? '文章已更新。' : '文章已创建。');
     editorOpen.value = false;
-    await loadData();
+    if (!editing) articles.reset();
+    await articles.load();
   } catch (error) {
     if (current === request)
       message.error(formatError(error, '保存文章失败。'));
@@ -386,9 +426,11 @@ function confirmPublish(article: TelegramReadingArticle) {
         return;
       try {
         await publishTelegramReadingArticleApi(article.id);
+        if (current !== request) return;
         message.success('文章摘要已发布。');
-        await loadData();
+        await articles.load();
       } catch (error) {
+        if (current !== request) return;
         message.error(
           formatError(error, '发布失败，请核对机器人令牌和频道权限。'),
         );
@@ -414,9 +456,11 @@ function confirmDelete(article: TelegramReadingArticle) {
         return;
       try {
         await deleteTelegramReadingArticleApi(article.id);
+        if (current !== request) return;
         message.success('文章已删除。');
-        await loadData();
+        await articles.load();
       } catch (error) {
+        if (current !== request) return;
         message.error(formatError(error, '删除文章失败。'));
       }
     },
@@ -437,33 +481,56 @@ function openGrant(article: TelegramReadingArticle) {
 }
 
 async function grantAccess() {
+  const article = grantArticle.value;
   if (
+    !grantOpen.value ||
     !canManage.value ||
     grantSaving.value ||
-    grantArticle.value?.bot !== botId.value
+    !article ||
+    article.bot !== botId.value
   )
     return;
   if (
-    !grantArticle.value ||
-    !grantDraft.user ||
-    grantDraft.duration_minutes < 1
+    !Number.isSafeInteger(grantDraft.user) ||
+    grantDraft.user < 1 ||
+    !Number.isInteger(grantDraft.duration_minutes) ||
+    grantDraft.duration_minutes < 1 ||
+    grantDraft.duration_minutes > 525_600
   ) {
     message.warning('请输入有效的内部用户 ID 和时长。');
     return;
   }
   const current = request;
+  const key = grantKey.value;
   grantSaving.value = true;
   try {
-    await grantTelegramReadingArticleApi(grantArticle.value.id, {
+    const payload = {
       duration_minutes: grantDraft.duration_minutes,
+      request_id: pendingGrantId.value ?? createRequestId(),
       user: grantDraft.user,
-    });
+    };
+    pendingGrants.set(key, payload.request_id);
+    const result = await grantTelegramReadingArticleApi(article.id, payload);
+    if (
+      result.request_id !== payload.request_id ||
+      result.user !== payload.user ||
+      result.channel !== article.channel ||
+      typeof result.replayed !== 'boolean' ||
+      !Number.isFinite(Date.parse(result.expires_at))
+    )
+      throw new Error('授权回执不匹配');
+    if (pendingGrants.get(key) === payload.request_id)
+      pendingGrants.delete(key);
     if (current !== request) return;
-    message.success('本频道的积分阅读权限已授予。');
+    message.success(
+      result.replayed
+        ? '已核对原授权，未重复增加阅读时长。'
+        : '本频道的积分阅读权限已授予。',
+    );
     grantOpen.value = false;
   } catch (error) {
     if (current === request)
-      message.error(formatError(error, '授予阅读权限失败。'));
+      message.error(formatError(error, '授权结果未确认，请保留原参数重试。'));
   } finally {
     if (current === request) grantSaving.value = false;
   }
@@ -529,11 +596,8 @@ function selectChannel(option: undefined | { value: number }) {
 
 async function restore() {
   const current = ++request;
-  articles.value = [];
-  rewards.value = [];
-  articleCount.value = 0;
-  rewardCount.value = 0;
-  loading.value = false;
+  articles.reset();
+  rewards.reset();
   settingsLoading.value = false;
   savingSettings.value = false;
   settings.value = undefined;
@@ -541,6 +605,7 @@ async function restore() {
   editorSaving.value = false;
   grantOpen.value = false;
   grantSaving.value = false;
+  grantArticle.value = undefined;
   bots.reset();
   channels.reset();
   if (!allowed.value || route.name !== 'TelegramReading') return;
@@ -548,7 +613,7 @@ async function restore() {
   if (current !== request || !botId.value) return;
   await channels.resolve(route.query.channel);
   if (current !== request) return;
-  await Promise.all([loadSettings(), loadData()]);
+  await Promise.all([loadSettings(), articles.load(), rewards.load()]);
 }
 
 watch(
@@ -618,17 +683,26 @@ watch(
       <template v-if="botId">
         <Tabs v-model:active-key="activeTab">
           <Tabs.TabPane key="articles" tab="文章管理">
-            <Card :loading="loading">
+            <Card>
+              <Alert
+                v-if="articles.failure && !articles.loading"
+                type="error"
+                show-icon
+                :message="formatError(articles.failure.cause, '读取文章失败。')"
+              >
+                <template #action>
+                  <Button size="small" @click="articles.load">重新加载</Button>
+                </template>
+              </Alert>
               <Table
+                v-else
                 :columns="articleColumns"
-                :data-source="articles"
-                :pagination="{
-                  total: articleCount,
-                  pageSize: 50,
-                  hideOnSinglePage: true,
-                }"
+                :data-source="articles.items"
+                :loading="articles.loading"
+                :pagination="articles.pagination"
                 :row-key="(record) => record.id"
                 :scroll="{ x: 1222 }"
+                @change="articles.changePage"
               >
                 <template #bodyCell="{ column, record }">
                   <template v-if="column.key === 'tier'">
@@ -823,18 +897,32 @@ watch(
             <PointsLedger v-if="activeTab === 'points'" :bot-id="botId" />
           </Tabs.TabPane>
 
-          <Tabs.TabPane key="rewards" :tab="`奖励记录（${rewardCount}）`">
-            <Card :loading="loading">
+          <Tabs.TabPane
+            key="rewards"
+            :tab="`奖励记录（${rewards.pagination.total}）`"
+          >
+            <Card>
+              <Alert
+                v-if="rewards.failure && !rewards.loading"
+                type="error"
+                show-icon
+                :message="
+                  formatError(rewards.failure.cause, '读取奖励记录失败。')
+                "
+              >
+                <template #action>
+                  <Button size="small" @click="rewards.load">重新加载</Button>
+                </template>
+              </Alert>
               <Table
+                v-else
                 :columns="rewardColumns"
-                :data-source="rewards"
-                :pagination="{
-                  total: rewardCount,
-                  pageSize: 50,
-                  hideOnSinglePage: true,
-                }"
+                :data-source="rewards.items"
+                :loading="rewards.loading"
+                :pagination="rewards.pagination"
                 :row-key="(record) => record.id"
                 :scroll="{ x: 950 }"
+                @change="rewards.changePage"
               >
                 <template #bodyCell="{ column, record }">
                   <template v-if="column.key === 'clicker_present'">
@@ -937,9 +1025,13 @@ watch(
   <Modal
     v-model:open="grantOpen"
     title="授予本频道积分阅读权限"
-    ok-text="授予"
+    :ok-text="pendingGrantId && !grantSaving ? '重试原授权' : '授予'"
     cancel-text="取消"
     :confirm-loading="grantSaving"
+    :mask-closable="false"
+    :closable="!grantSaving"
+    :keyboard="!grantSaving"
+    :cancel-button-props="{ disabled: grantSaving }"
     @ok="grantAccess"
   >
     <p class="mb-4 text-sm text-muted-foreground">
@@ -948,15 +1040,31 @@ watch(
         grantArticle?.channel_title || '所选频道'
       }}，本次授权只适用于该频道的积分文章，不增加用户积分。
     </p>
-    <Form layout="vertical">
+    <Alert
+      v-if="pendingGrantId && !grantSaving"
+      type="warning"
+      class="mb-3 break-all"
+      show-icon
+      message="上次授权尚未确认，原参数重试不会重复增加时长。修改参数将视为新的授权。"
+      :description="`请求编号 ${pendingGrantId}`"
+    />
+    <Form layout="vertical" :disabled="grantSaving">
       <Form.Item label="后台 Telegram 用户记录 ID" required>
-        <InputNumber v-model:value="grantDraft.user" :min="1" class="w-full" />
+        <InputNumber
+          v-model:value="grantDraft.user"
+          :min="1"
+          :precision="0"
+          aria-label="后台 Telegram 用户记录 ID"
+          class="w-full"
+        />
       </Form.Item>
       <Form.Item label="增加分钟数" required>
         <InputNumber
           v-model:value="grantDraft.duration_minutes"
+          aria-label="增加分钟数"
           :min="1"
           :max="525600"
+          :precision="0"
           class="w-full"
         />
       </Form.Item>

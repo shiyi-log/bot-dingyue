@@ -139,6 +139,20 @@ class ReadingConcurrencyTests(TransactionTestCase):
         self.assertFalse(TelegramReadingAccess.objects.exists())
         self._assert_grants()
 
+    def test_concurrent_clicks_on_reused_inline_id_only_reward_current_sharer(self):
+        self._submit(self._share(sharer=101), self.bot)
+        self.bot.telegram_id = 7002
+        self.bot.save(update_fields=["telegram_id"])
+        with patch.object(ReadingTransport, "telegram_bot_id", 7002):
+            self._submit(self._share(sharer=202), self.bot)
+            previous, current = self._race(self._click(10, user=101), self._click(11, user=202))
+        self.assertNotIn(self.article.body, previous)
+        self.assertIn(self.article.body, current)
+        self._assert_grants((202, "group-a"))
+        self.assertEqual(TelegramReadingAccess.objects.get().telegram_bot_id, 7002)
+        self.assertIsNone(TelegramReadingShareCard.objects.get(telegram_bot_id=7001).clicked_at)
+        self.assertEqual(TelegramReadingReward.objects.get().telegram_bot_id, 7002)
+
     def test_sharer_and_other_reader_get_separate_private_replies_on_same_card(self):
         self._submit(self._share(), self.bot)
         sharer, other = self._race(self._click(10), self._click(11, 202))

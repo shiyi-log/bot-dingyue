@@ -1,6 +1,7 @@
 """验证阅读层级、付费商品归属及只读积分流水。"""
 
 from datetime import date, timedelta
+from uuid import uuid4
 
 from django.contrib.auth import get_user_model
 from django.test import TestCase, override_settings
@@ -9,6 +10,7 @@ from rest_framework.test import APIClient
 
 from botcore.models import (
     ModuleSwitch,
+    ReadingGrantReceipt,
     ReadingPointAccount,
     ReadingPointEntry,
     ShopProduct,
@@ -97,11 +99,13 @@ class ReadingTiersAPITests(TestCase):
     def test_article_with_rewards_can_be_disabled_but_cannot_be_deleted(self):
         article = TelegramReadingArticle.objects.create(bot=self.bot, channel=self.channel)
         card = TelegramReadingShareCard.objects.create(
-            bot=self.bot, article=article, inline_message_id="test-rewarded", sharer=self.reader,
+            bot=self.bot, telegram_bot_id=self.bot.telegram_id, article=article,
+            inline_message_id="test-rewarded", sharer=self.reader,
             result_id=f"article:{article.pk}:group",
         )
         reward = TelegramReadingReward.objects.create(
-            bot=self.bot, channel=self.channel, sharer=self.reader, clicker=self.reader, card=card,
+            bot=self.bot, telegram_bot_id=self.bot.telegram_id, channel=self.channel,
+            sharer=self.reader, clicker=self.reader, card=card,
             target_chat_instance="test-chat", reward_date=date(2026, 12, 1), minutes=60,
         )
         url = f"{ARTICLES}{article.pk}/"
@@ -129,7 +133,7 @@ class ReadingTiersAPITests(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data["tier"], "points")
         url = f"{ARTICLES}{response.data['id']}/"
-        grant = {"user": self.reader.pk, "duration_minutes": 10}
+        grant = {"request_id": str(uuid4()), "user": self.reader.pk, "duration_minutes": 10}
         for tier in ("free", "paid"):
             with self.subTest(tier=tier):
                 self.assertEqual(self.client.patch(url, {"tier": tier}, format="json").data["tier"], tier)
@@ -145,6 +149,47 @@ class ReadingTiersAPITests(TestCase):
         self.assertEqual(self.client.post(url + "grant/", grant, format="json").status_code, 200)
         access = TelegramReadingAccess.objects.filter(bot=self.bot, user=self.reader, channel=self.channel)
         self.assertTrue(access.exists())
+
+    def test_grant_replay_returns_original_expiry_and_conflicts_with_changed_intent(self):
+        article = TelegramReadingArticle.objects.create(bot=self.bot, channel=self.channel)
+        url = f"{ARTICLES}{article.pk}/grant/"
+        intent = {"user": self.reader.pk, "duration_minutes": 10}
+        for extra in ({}, {"request_id": "invalid"}, {"request_id": 1}):
+            response = self.client.post(url, {**intent, **extra}, format="json")
+            self.assertEqual(response.status_code, 400)
+            self.assertIn("request_id", response.data)
+        self.assertFalse(ReadingGrantReceipt.objects.exists())
+        self.assertFalse(TelegramReadingAccess.objects.exists())
+        data = {**intent, "request_id": str(uuid4())}
+        first = self.client.post(url, data, format="json")
+        self.assertEqual(first.status_code, 200, first.data)
+        self.assertEqual(first.data["request_id"], data["request_id"])
+        self.assertFalse(first.data["replayed"])
+        expires = TelegramReadingAccess.objects.get().expires_at
+        second = self.client.post(url, {**data, "request_id": str(uuid4())}, format="json")
+        self.assertEqual(second.status_code, 200)
+        self.assertFalse(second.data["replayed"])
+        replayed = self.client.post(url, data, format="json")
+        self.assertEqual(replayed.status_code, 200)
+        self.assertEqual(replayed.json(), {**first.json(), "replayed": True})
+        for changes in ({"duration_minutes": 11}, {"user": TelegramUser.objects.create(telegram_id=995).pk}):
+            self.assertEqual(self.client.post(url, {**data, **changes}, format="json").status_code, 409)
+        other_article = TelegramReadingArticle.objects.create(bot=self.bot, channel=self.channel)
+        self.assertEqual(self.client.post(f"{ARTICLES}{other_article.pk}/grant/", data, format="json").status_code, 409)
+        TelegramBot.objects.filter(pk=self.bot.pk).update(telegram_id=7003)
+        self.assertEqual(self.client.post(url, data, format="json").status_code, 409)
+        self.assertEqual(TelegramReadingAccess.objects.get().expires_at, expires + timedelta(minutes=10))
+        self.assertEqual(ReadingGrantReceipt.objects.count(), 2)
+
+    def test_grant_requires_a_current_bot_identity_and_existing_reader(self):
+        article = TelegramReadingArticle.objects.create(bot=self.bot, channel=self.channel)
+        url = f"{ARTICLES}{article.pk}/grant/"
+        data = {"request_id": str(uuid4()), "user": self.reader.pk, "duration_minutes": 10}
+        self.assertEqual(self.client.post(url, {**data, "user": 999999}, format="json").status_code, 404)
+        TelegramBot.objects.filter(pk=self.bot.pk).update(telegram_id=None)
+        self.assertEqual(self.client.post(url, data, format="json").status_code, 409)
+        self.assertFalse(ReadingGrantReceipt.objects.exists())
+        self.assertFalse(TelegramReadingAccess.objects.exists())
 
     def test_only_same_bot_ordinary_subscription_product_can_be_selected(self):
         service = SubscriptionService.objects.create(

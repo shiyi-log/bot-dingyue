@@ -195,8 +195,9 @@ async function revoke(item: CommerceCdkCode) {
   try {
     const result = await revokeCommerceCdkApi(item.id, props.bot);
     if (owner !== session) return;
+    // 等待期间管理员可以切换卡种或商品，回执始终按提交时的兑换码核验。
     if (
-      !matchesTarget(result) ||
+      result.bot !== item.bot ||
       result.id !== item.id ||
       result.kind !== item.kind ||
       result.product !== item.product ||

@@ -119,6 +119,71 @@ class TelegramReadingTests(TestCase):
         self.assertEqual(self._click(14, card="card-2", target="other").replies_sent, 1)
         self.assertEqual(TelegramReadingReward.objects.count(), 1)
 
+    def test_chosen_requires_current_enabled_bot_and_transport_identity(self):
+        for number, identity in enumerate((0, 7002), start=1):
+            self.transport.telegram_bot_id = identity
+            self._share(number, card=f"unbound-{number}")
+        self.transport.telegram_bot_id = 7001
+        TelegramBot.objects.filter(pk=self.bot.pk).update(enabled=False)
+        self._share(3, card="disabled")
+        # 模拟轮询工作进程仍然持有换绑前的机器人和令牌。
+        TelegramBot.objects.filter(pk=self.bot.pk).update(enabled=True, telegram_id=7002)
+        self._share(4, card="stale")
+        self.assertFalse(TelegramReadingShareCard.objects.exists())
+        self.assertFalse(TelegramUser.objects.filter(telegram_id=101).exists())
+        self.assertFalse(self.transport.messages)
+
+    def test_rebound_bot_cannot_claim_an_old_or_unidentified_share(self):
+        self._share(1, card="original")
+        self._share(2, card="legacy")
+        TelegramReadingShareCard.objects.filter(inline_message_id="legacy").update(telegram_bot_id=0)
+        self.bot.telegram_id = self.transport.telegram_bot_id = 7002
+        self.bot.save(update_fields=["telegram_id"])
+        for number, card in enumerate(("original", "legacy"), start=3):
+            self.assertEqual(self._click(number, card=card).replies_sent, 1)
+            self.assertNotIn(self.article.body, self.transport.messages[-1][1])
+        self.assertFalse(TelegramReadingShareCard.objects.exclude(clicked_at=None).exists())
+        self.assertFalse(TelegramReadingReward.objects.exists())
+        self.assertFalse(TelegramReadingAccess.objects.exists())
+
+    def test_same_card_and_destination_have_separate_daily_limits_after_rebinding(self):
+        now = timezone.now()
+        with patch("django.utils.timezone.now", return_value=now):
+            for identity in (7001, 7002):
+                self.bot.telegram_id = self.transport.telegram_bot_id = identity
+                self.bot.save(update_fields=["telegram_id"])
+                # 两个真实身份可以复用同一更新编号、内联消息编号和目标会话编号。
+                self._share()
+                self.assertEqual(self._click(11).replies_sent, 1)
+                self.assertIn(self.article.body, self.transport.messages[-1][1])
+                self.assertEqual(self._click(11).replies_sent, 0)
+                self._share(12, card="repeat")
+                self.assertEqual(self._click(13, card="repeat").replies_sent, 1)
+        self.assertEqual(TelegramReadingShareCard.objects.count(), 4)
+        self.assertCountEqual(
+            TelegramReadingReward.objects.values_list("telegram_bot_id", "card__telegram_bot_id"),
+            [(7001, 7001), (7002, 7002)],
+        )
+        self.assertCountEqual(
+            TelegramReadingAccess.objects.values_list("telegram_bot_id", "expires_at"),
+            [(7001, now + timedelta(hours=1)), (7002, now + timedelta(hours=1))],
+        )
+        listed = self.client.get("/api/reading/rewards/", {"bot": self.bot.pk})
+        self.assertEqual(listed.status_code, 200)
+        [current] = listed.json()["results"]
+        self.assertEqual(current["id"], TelegramReadingReward.objects.get(telegram_bot_id=7002).pk)
+
+    def test_rebinding_between_click_and_retry_does_not_disclose_or_grant_again(self):
+        self._share()
+        with patch.object(self.transport, "send_message", side_effect=TimeoutError), self.assertRaises(TimeoutError):
+            self._click(11)
+        TelegramBot.objects.filter(pk=self.bot.pk).update(telegram_id=7002)
+        self.assertEqual(self._click(11).replies_sent, 1)
+        self.assertNotIn(self.article.body, self.transport.messages[-1][1])
+        self.assertEqual(self._click(11).replies_sent, 0)
+        self.assertEqual(TelegramReadingReward.objects.get().telegram_bot_id, 7001)
+        self.assertEqual(TelegramReadingAccess.objects.get().telegram_bot_id, 7001)
+
     def test_no_midnight_reset_and_expired_access_requires_a_new_eligible_share(self):
         midnight = datetime(2026, 11, 3, 16, tzinfo=UTC)
         with patch("django.utils.timezone.now", return_value=midnight - timedelta(hours=2)):

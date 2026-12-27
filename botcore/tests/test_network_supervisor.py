@@ -52,8 +52,11 @@ class WorkerPlanTests(TestCase):
     def setUp(self):
         self.enterContext(patch.dict(os.environ, OFFLINE))
 
-    def test_default_loopback_plan_includes_notification_delivery_without_explicit_flags(self):
+    def test_empty_environment_offline_and_explicit_loopback_permissions(self):
         with patch.dict(os.environ, {}, clear=True), patch.object(supervisor, "pending_url", return_value=""):
+            self.assertEqual(supervisor.worker_commands(), set())
+            self.assertEqual(supervisor.worker_commands(local_launcher=True, loopback_web=True), set())
+            os.environ.update({key: "1" for key in OFFLINE})
             expected = TELEGRAM | TRON | {BARK, NOTICE, FROZEN}
             self.assertEqual(supervisor.worker_commands(), expected)
             self.assertEqual(supervisor.worker_commands(local_launcher=True, loopback_web=True), expected)

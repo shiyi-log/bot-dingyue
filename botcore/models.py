@@ -449,10 +449,25 @@ class TelegramReadingAccess(models.Model):
         return super().save(*args, **kwargs)
 
 
+class ReadingGrantReceipt(models.Model):
+    """保留一次手工授权的身份、输入和结果。旧请求不会因删除文章而成为新授权。"""
+
+    request_id = models.UUIDField(primary_key=True)
+    bot_id = models.PositiveBigIntegerField()
+    telegram_bot_id = models.PositiveBigIntegerField()
+    article_id = models.PositiveBigIntegerField()
+    channel_id = models.PositiveBigIntegerField()
+    user_id = models.PositiveBigIntegerField()
+    duration_minutes = models.PositiveIntegerField()
+    expires_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
 class TelegramReadingShareCard(models.Model):
     """记录内联卡片的选择结果和后续点击证据。"""
 
     bot = models.ForeignKey(TelegramBot, on_delete=models.CASCADE, related_name="reading_share_cards")
+    telegram_bot_id = models.PositiveBigIntegerField(default=0, db_default=0, editable=False)
     article = models.ForeignKey(TelegramReadingArticle, on_delete=models.CASCADE, related_name="share_cards")
     result_id = models.CharField(max_length=64)
     inline_message_id = models.CharField(max_length=256, blank=True, null=True)
@@ -476,8 +491,8 @@ class TelegramReadingShareCard(models.Model):
         ordering = ["-created_at", "-id"]
         constraints = [
             models.UniqueConstraint(
-                fields=["bot", "inline_message_id"],
-                name="unique_reading_inline_message",
+                fields=["bot", "telegram_bot_id", "inline_message_id"],
+                name="reading_inline_identity",
             ),
         ]
         indexes = [
@@ -490,6 +505,7 @@ class TelegramReadingReward(models.Model):
     """按机器人、分享者、目标会话和北京时间 04:00 起算的分享日去重。"""
 
     bot = models.ForeignKey(TelegramBot, on_delete=models.CASCADE, related_name="reading_rewards")
+    telegram_bot_id = models.PositiveBigIntegerField(default=0, db_default=0, editable=False)
     channel = models.ForeignKey(TelegramGroup, on_delete=models.PROTECT, related_name="reading_rewards")
     sharer = models.ForeignKey(TelegramUser, on_delete=models.CASCADE, related_name="reading_rewards")
     clicker = models.ForeignKey(
@@ -505,8 +521,8 @@ class TelegramReadingReward(models.Model):
         ordering = ["-created_at", "-id"]
         constraints = [
             models.UniqueConstraint(
-                fields=["bot", "sharer", "target_chat_instance", "reward_date"],
-                name="unique_reading_daily_reward_target",
+                fields=["bot", "telegram_bot_id", "sharer", "target_chat_instance", "reward_date"],
+                name="reading_reward_identity",
             ),
         ]
 

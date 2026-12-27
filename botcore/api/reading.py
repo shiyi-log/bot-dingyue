@@ -1,7 +1,6 @@
 """限时阅读文章、机器人参数和分享奖励的后台接口。"""
 
-from datetime import timedelta
-
+from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import transaction
 from django.db.models import F
 from django.db.models.deletion import ProtectedError
@@ -23,17 +22,16 @@ from botcore.models import (
     TelegramBot,
     TelegramBotGroup,
     TelegramGroup,
-    TelegramReadingAccess,
     TelegramReadingArticle,
     TelegramReadingReward,
     TelegramReadingSettings,
     TelegramUser,
 )
+from botcore.reading.grants import GrantConflict, grant_article_access
 from botcore.reading.services import (
     MAX_CARD_HOURS,
     PublicationConflict,
     PublicationUnknown,
-    grant_reading_access,
     publication_busy,
     publish_article,
     reading_settings,
@@ -165,8 +163,14 @@ class ReadingRewardSerializer(serializers.ModelSerializer):
 
 
 class ReadingGrantSerializer(serializers.Serializer):
-    user = serializers.IntegerField(min_value=1)
+    request_id = serializers.UUIDField()
+    user = serializers.IntegerField(min_value=1, max_value=MAX_TELEGRAM_IDENTIFIER)
     duration_minutes = serializers.IntegerField(min_value=1, max_value=525600)
+
+    def validate_request_id(self, value):
+        if not isinstance(self.initial_data["request_id"], str):
+            raise serializers.ValidationError("请提交 UUID 格式的授权请求编号。")
+        return value
 
 
 class ReadingPublicationBusy(APIException):
@@ -236,28 +240,28 @@ class TelegramReadingArticleViewSet(viewsets.ModelViewSet):
         return Response(self.get_serializer(article).data)
 
     @action(detail=True, methods=["post"])
-    @transaction.atomic
     def grant(self, request, pk=None):
         article = self.get_object()
-        if article.tier != TelegramReadingArticle.Tier.POINTS:
-            raise serializers.ValidationError({"detail": "仅积分层文章支持手工授权，授权只在来源频道生效。"})
         serializer = ReadingGrantSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
-        user = TelegramUser.objects.filter(pk=serializer.validated_data["user"]).first()
-        if user is None:
-            raise NotFound("用户不存在。")
-        access = grant_reading_access(
-            bot=article.bot,
-            article=article,
-            user=user,
-            duration=timedelta(minutes=serializer.validated_data["duration_minutes"]),
-            source=TelegramReadingAccess.Source.ADMIN,
-        )
-        return Response({"user": user.pk, "channel": article.channel_id, "expires_at": access.expires_at})
+        try:
+            receipt, replayed = grant_article_access(article, **serializer.validated_data)
+        except (TelegramBot.DoesNotExist, TelegramReadingArticle.DoesNotExist, TelegramUser.DoesNotExist):
+            raise NotFound("机器人、文章或用户不存在。") from None
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({"detail": exc.messages[0]}) from exc
+        except GrantConflict as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        return Response({
+            "request_id": str(receipt.pk), "replayed": replayed, "user": receipt.user_id,
+            "channel": receipt.channel_id, "expires_at": receipt.expires_at,
+        })
 
 
 class TelegramReadingRewardViewSet(viewsets.ReadOnlyModelViewSet):
-    queryset = TelegramReadingReward.objects.select_related("bot", "channel", "sharer", "clicker", "card")
+    queryset = TelegramReadingReward.objects.filter(
+        telegram_bot_id__gt=0, telegram_bot_id=F("bot__telegram_id"),
+    ).select_related("bot", "channel", "sharer", "clicker", "card")
     serializer_class = ReadingRewardSerializer
     filterset_fields = ["bot", "channel", "reward_date"]
     ordering_fields = ["created_at", "reward_date", "minutes"]

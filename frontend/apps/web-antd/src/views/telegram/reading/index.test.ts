@@ -4,7 +4,12 @@ import { createMemoryHistory, createRouter } from 'vue-router';
 import { message, Modal } from 'ant-design-vue';
 import { afterEach, expect, it, vi } from 'vitest';
 
-import { choose, click, input } from '../commerce/commerce-test-helpers';
+import {
+  button,
+  choose,
+  click,
+  input,
+} from '../commerce/commerce-test-helpers';
 import { pendingResponse } from '../lightsail/pending-response';
 import ReadingPage from './index.vue';
 
@@ -63,7 +68,7 @@ let unmount: () => void;
 
 async function mount(
   beforeFirstBotRead?: (url: string) => Promise<void>,
-  { bound = false, articles = false } = {},
+  { bound = false, articles = false, paged = false } = {},
 ) {
   request.mockImplementation(async ({ data, method, params, url }) => {
     if (url === '/bots/1/' || url === '/bots/2/') {
@@ -94,6 +99,20 @@ async function mount(
       return { data: { ...data, channel: 3, id: 1 } };
     if (url === '/reading/articles/' && method === 'POST')
       return { data: { ...data, id: 4 } };
+    if (url.endsWith('/grant/') && method === 'POST') {
+      return {
+        data: {
+          ...data,
+          channel: 3,
+          expires_at: '2027-01-01T20:00:00Z',
+          replayed: true,
+        },
+      };
+    }
+    if (url === '/groups/7/')
+      return {
+        data: { id: 7, title: '新来源频道', bot: 1, group_type: 'channel' },
+      };
     if (url === '/groups/') {
       return {
         data: {
@@ -109,6 +128,18 @@ async function mount(
     if (bot === 1) await beforeFirstBotRead?.(url);
     if (url === '/reading/settings/')
       return { data: settings(bot, bot === 1 && bound ? 7 : null) };
+    if (paged && ['/reading/articles/', '/reading/rewards/'].includes(url)) {
+      const row = {
+        bot,
+        channel: params.channel ?? 3,
+        id: params.page,
+        channel_title: `奖励-${bot}-第${params.page}页`,
+        title: `文章-${bot}-第${params.page}页`,
+        tier: 'points',
+        enabled: true,
+      };
+      return { data: { count: 83, results: [row] } };
+    }
     if (url === '/reading/rewards/') return { data: rewards(bot) };
     if (url === '/reading/articles/') {
       const results = articles
@@ -463,3 +494,236 @@ it('仅进入积分流水后查询，使用当前机器人且不带频道过滤'
   expect(calls).toHaveLength(1);
   expect(calls[0]?.[0].params).toEqual({ bot: 1, page: 1, page_size: 20 });
 });
+
+async function goTo(page: number) {
+  const item = await vi.waitFor(() => {
+    const node = pane()?.querySelector<HTMLElement>(
+      `.ant-pagination-item-${page}`,
+    );
+    if (!node) throw new Error('等待分页器');
+    return node;
+  });
+  item.click();
+  await nextTick();
+}
+
+function callsTo(url: string) {
+  return request.mock.calls
+    .filter(([call]) => call.url === url)
+    .map(([call]) => call);
+}
+
+it(
+  '文章和奖励记录独立向服务端翻页，切换机器人和频道后都从第一页显示',
+  { timeout: 20_000 },
+  async () => {
+    const router = await mount(undefined, { paged: true });
+    await goTo(3);
+    await vi.waitFor(() =>
+      expect(pane()?.textContent).toContain('文章-1-第3页'),
+    );
+    expect(callsTo('/reading/articles/').at(-1).params).toEqual({
+      bot: 1,
+      page: 3,
+      page_size: 20,
+    });
+    expect(callsTo('/reading/rewards/')).toHaveLength(1);
+    await openTab('奖励记录');
+    await goTo(2);
+    await vi.waitFor(() =>
+      expect(pane()?.textContent).toContain('奖励-1-第2页'),
+    );
+    expect(callsTo('/reading/rewards/').at(-1).params).toEqual({
+      bot: 1,
+      page: 2,
+      page_size: 20,
+    });
+    expect(callsTo('/reading/articles/')).toHaveLength(2);
+    await openTab('文章管理');
+    expect(pane()?.textContent).toContain('文章-1-第3页');
+    await router.replace('/admin/reading?bot=1&channel=7');
+    await vi.waitFor(() =>
+      expect(pane()?.textContent).toContain('文章-1-第1页'),
+    );
+    for (const path of ['/reading/articles/', '/reading/rewards/']) {
+      expect(callsTo(path).at(-1).params).toEqual({
+        bot: 1,
+        channel: 7,
+        page: 1,
+        page_size: 20,
+      });
+    }
+    await goTo(2);
+    await vi.waitFor(() =>
+      expect(callsTo('/reading/articles/').at(-1).params).toEqual({
+        bot: 1,
+        channel: 7,
+        page: 2,
+        page_size: 20,
+      }),
+    );
+    await router.replace('/admin/reading?bot=2');
+    await vi.waitFor(() =>
+      expect(pane()?.textContent).toContain('文章-2-第1页'),
+    );
+    for (const path of ['/reading/articles/', '/reading/rewards/']) {
+      expect(callsTo(path).at(-1).params).toEqual({
+        bot: 2,
+        page: 1,
+        page_size: 20,
+      });
+    }
+  },
+);
+
+it.each(['文章管理', '奖励记录'])(
+  '%s 忽略逆序返回的旧页内容及总数',
+  { timeout: 15_000 },
+  async (tab) => {
+    await mount(undefined, { paged: true });
+    await openTab(tab);
+    const old = pendingResponse();
+    request.mockReturnValueOnce(old.promise);
+    await goTo(2);
+    await goTo(3);
+    await vi.waitFor(() => expect(pane()?.textContent).toContain('第3页'));
+    old.resolve({
+      data: {
+        count: 1,
+        results: [
+          { bot: 1, channel: 3, id: 500, title: '过期', channel_title: '过期' },
+        ],
+      },
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(pane()?.textContent).not.toContain('过期');
+    expect(pane()?.textContent).toContain('第3页');
+    expect(
+      pane()?.querySelector('.ant-pagination-item-active')?.textContent,
+    ).toBe('3');
+  },
+);
+
+it(
+  '删除导致末页失效时仅重读一次第一页，奖励列表不被重置',
+  { timeout: 15_000 },
+  async () => {
+    await mount(undefined, { paged: true });
+    await vi.waitFor(() =>
+      expect(pane()?.textContent).toContain('文章-1-第1页'),
+    );
+    request.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 404, data: {} },
+    });
+    await goTo(5);
+    await vi.waitFor(() =>
+      expect(
+        callsTo('/reading/articles/').map(({ params }) => params.page),
+      ).toEqual([1, 5, 1]),
+    );
+    expect(callsTo('/reading/rewards/')).toHaveLength(1);
+    await vi.waitFor(() =>
+      expect(
+        pane()?.querySelector('.ant-pagination-item-active')?.textContent,
+      ).toBe('1'),
+    );
+  },
+);
+
+async function openGrant() {
+  await click('授权');
+  await vi.waitFor(() =>
+    expect(
+      document.querySelector('[aria-label="后台 Telegram 用户记录 ID"]'),
+    ).toBeTruthy(),
+  );
+  await input('后台 Telegram 用户记录 ID', '23');
+  await input('增加分钟数', '75');
+}
+
+it(
+  '授予期间防双击，超时或错误回执重试复用编号，已确认后再申请使用新编号',
+  { timeout: 20_000 },
+  async () => {
+    await mount(undefined, { articles: true });
+    await openGrant();
+    const url = '/reading/articles/1/grant/';
+    const pending = pendingResponse();
+    const toast = vi.spyOn(message, 'success');
+    request.mockReturnValueOnce(pending.promise);
+    const submit = button('授予')!;
+    submit.click();
+    submit.click();
+    await nextTick();
+    const first = callsTo(url)[0].data;
+    expect(first).toEqual({
+      user: 23,
+      duration_minutes: 75,
+      request_id: expect.stringMatching(/^[\da-f-]{36}$/u),
+    });
+    expect(callsTo(url)).toHaveLength(1);
+    pending.reject(new Error('timeout'));
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain(first.request_id),
+    );
+    request.mockResolvedValueOnce({
+      data: {
+        user: 23,
+        channel: 3,
+        request_id: 'wrong',
+        replayed: true,
+        expires_at: '2026-12-29T23:00:00Z',
+      },
+    });
+    await click('重试原授权');
+    await vi.waitFor(() => expect(callsTo(url)).toHaveLength(2));
+    expect(toast).not.toHaveBeenCalled();
+    await click('重试原授权');
+    await vi.waitFor(() =>
+      expect(toast).toHaveBeenCalledWith(expect.stringContaining('未重复增加')),
+    );
+    expect(callsTo(url).map(({ data }) => data)).toEqual([first, first, first]);
+    await openGrant();
+    await click('授予');
+    expect(callsTo(url)[3].data.request_id).not.toBe(first.request_id);
+  },
+);
+
+it(
+  '未确认授权按用户、时长、文章和机器人分别保留编号',
+  { timeout: 25_000 },
+  async () => {
+    const router = await mount(undefined, { paged: true });
+    const firstURL = '/reading/articles/1/grant/';
+    async function failGrant(url: string) {
+      request.mockRejectedValueOnce(new Error('timeout'));
+      await click('授予');
+      const payload = callsTo(url).at(-1).data;
+      await vi.waitFor(() =>
+        expect(document.body.textContent).toContain(payload.request_id),
+      );
+      return payload.request_id;
+    }
+    await openGrant();
+    const ids = [await failGrant(firstURL)];
+    await input('后台 Telegram 用户记录 ID', '24');
+    ids.push(await failGrant(firstURL));
+    await input('增加分钟数', '90');
+    ids.push(await failGrant(firstURL));
+    await click('取消');
+    await goTo(2);
+    await vi.waitFor(() =>
+      expect(pane()?.textContent).toContain('文章-1-第2页'),
+    );
+    await openGrant();
+    ids.push(await failGrant('/reading/articles/2/grant/'));
+    await router.replace('/admin/reading?bot=2');
+    await vi.waitFor(() =>
+      expect(pane()?.textContent).toContain('文章-2-第1页'),
+    );
+    await openGrant();
+    ids.push(await failGrant(firstURL));
+    expect(new Set(ids).size).toBe(5);
+  },
+);

@@ -34,7 +34,7 @@ MODULES = {
     ACCOUNT_LOGIN_MODULE: Module(
         "Telegram 账号登录与会话检查", "Telegram",
         "允许从后台手动发送验证码、提交登录步骤和检查会话，不会启动个人账号后台监听。",
-        ("accounts",),
+        ("accounts",), default=False,
     ),
     "buttons": Module(
         "按钮设置", "Telegram", "机器人按钮和键盘设置常驻。按钮实际执行仍按所属可选业务模块判断。",
@@ -83,7 +83,7 @@ CORE_MODULES = frozenset(key for key, spec in MODULES.items() if not spec.switch
 
 
 def account_network_from_environment() -> bool:
-    return os.environ.get("ENABLE_TELEGRAM_ACCOUNT_NETWORK", "1") == "1"
+    return os.environ.get("ENABLE_TELEGRAM_ACCOUNT_NETWORK") == "1"
 
 
 def _configured(rows, key):

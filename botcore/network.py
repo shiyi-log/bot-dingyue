@@ -1,4 +1,4 @@
-"""网络许可优先使用数据库中的选择，再读取环境配置，未指定时默认开启。"""
+"""网络访问许可。每次操作从共享数据库读取，未保存的项目按旧部署配置启动。"""
 
 import os
 
@@ -27,7 +27,7 @@ def _default(key: str) -> bool:
         return settings.ENABLE_AWS_LIGHTSAIL_NETWORK
     if key == "price_888":
         return settings.ENABLE_PRICE_888_NETWORK
-    default = os.getenv("ENABLE_TELEGRAM_NETWORK", "1") if key == "usdt_price" else "1"
+    default = os.getenv("ENABLE_TELEGRAM_NETWORK", "0") if key == "usdt_price" else "0"
     return os.getenv(f"ENABLE_{key.upper()}_NETWORK", default) == "1"
 
 
