@@ -233,7 +233,8 @@ def _observe(row: LightsailOperation, account_id: int, version: int, client: Lig
 
 def operation_status(account_id: int, request_id: UUID, *, region: str, version: int) -> LightsailOperation:
     """客户端只能用本地请求编号查证。操作编号和目标一律从原回执取得。"""
-    _require_cloud()
+    # 本地未知结果和已确认的终态不访问 AWS。在途结果由 _client_for 校验联网许可。
+    check_module()
     _check_scope(account_id, version)
     row = LightsailOperation.objects.filter(
         pk=request_id, scope_digest=_scope(account_id, version, region),

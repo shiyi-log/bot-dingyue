@@ -187,6 +187,18 @@ class LightsailAPITests(TestCase):
         self.assertEqual(self.lookup(key).status_code, 401)
         self.aws.operation.assert_not_called()
 
+    def test_completed_receipt_uses_only_local_data_when_network_is_disabled(self):
+        self.account()
+        key = str(uuid4())
+        self.aws.act.return_value = {**RESULT, "status": "Succeeded"}
+        self.assertEqual(self.action(request_id=key).status_code, 202)
+        self.sdk.reset_mock()
+        with override_settings(ENABLE_AWS_LIGHTSAIL_NETWORK=False):
+            result = self.lookup(key)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["status"], "Succeeded")
+        self.sdk.assert_not_called()
+
     def test_recent_operations_omit_old_unscoped_receipts_and_avoid_aws_fanout(self):
         self.account()
         LightsailOperation.objects.create(
@@ -619,6 +631,8 @@ class LightsailAPITests(TestCase):
             [row] = self.client.get(url, self.scope).json()["operations"]
             self.assertEqual(row["request_id"], request_id)
             self.assertTrue(row["can_release"])
+            self.assertEqual(self.lookup(request_id).json(), row)
+            self.assertEqual(self.lookup(request_id, region="us-west-2").status_code, 404)
             self.assertEqual(self.release(request_id).status_code, 204)
             self.assertEqual(self.client.patch(self.url, rotation, format="json").status_code, 200)
             self.assertEqual(self.client.get(url, self.scope).status_code, 409)
