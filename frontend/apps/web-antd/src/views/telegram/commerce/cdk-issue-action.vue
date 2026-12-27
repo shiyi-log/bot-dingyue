@@ -15,9 +15,10 @@ const props = defineProps<{
   disabled: boolean;
   enabled: boolean;
   product?: CommerceProduct;
+  standalone?: boolean;
   telegramBotId: null | string;
 }>();
-const emit = defineEmits<{ closed: [] }>();
+const emit = defineEmits<{ closed: [requestId?: string] }>();
 const auth = useAuthStore();
 const open = shallowRef(false);
 const pending = shallowRef(false);
@@ -35,9 +36,9 @@ function reset() {
   pending.value = Boolean(slot.value.read());
 }
 
-function closed() {
+function closed(requestId?: string) {
   reset();
-  emit('closed');
+  emit('closed', requestId);
 }
 
 watch(slot, reset, { immediate: true });
@@ -47,12 +48,20 @@ onDeactivated(reset);
 <template>
   <Button
     v-if="product || enabled || pending"
-    :type="product ? 'link' : 'primary'"
-    :size="product ? 'small' : 'middle'"
+    :type="product && !standalone ? 'link' : 'primary'"
+    :size="product && !standalone ? 'small' : 'middle'"
     :disabled="disabled || !telegramBotId || (!enabled && !pending)"
     @click="open = true"
   >
-    {{ pending ? '核对上次请求' : product ? '生成' : '生成充值码' }}
+    {{
+      pending
+        ? '核对上次请求'
+        : product
+          ? standalone
+            ? '生成商品码'
+            : '生成'
+          : '生成充值码'
+    }}
   </Button>
   <CdkGenerateDialog
     v-if="open"

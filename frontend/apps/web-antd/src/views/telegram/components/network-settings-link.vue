@@ -12,7 +12,7 @@ const auth = useAuthStore();
     class="text-primary underline"
     to="/admin/settings?tab=network"
   >
-    <slot>运行设置 → 网络调用</slot>
+    <slot>运行设置 → 后台任务</slot>
   </RouterLink>
-  <span v-else><slot>运行设置 → 网络调用</slot></span>
+  <span v-else><slot>运行设置 → 后台任务</slot></span>
 </template>

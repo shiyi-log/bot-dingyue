@@ -209,8 +209,8 @@ defineExpose({ showLatest });
     </p>
     <details class="mt-2 text-sm text-muted-foreground">
       <summary class="cursor-pointer">任务一直排队？</summary>
-      请确认机器人已启用，并在 <NetworkSettingsLink /> 检查 Telegram
-      网络和消息投递进程。 恢复投递前，请核对积压消息并取消已过时的内容。
+      请确认机器人已启用且允许 Telegram 联网，并在 <NetworkSettingsLink />
+      检查消息投递进程。恢复投递前，请核对积压消息并取消已过时的内容。
     </details>
   </Card>
 </template>

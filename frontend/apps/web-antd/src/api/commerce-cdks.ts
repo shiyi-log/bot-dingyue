@@ -95,7 +95,7 @@ export function saveCommerceCdkSettingsApi(
 export function getCommerceCdksApi(
   params: PaginatedQuery & {
     bot: number;
-    kind: CommerceCdkKind;
+    kind?: CommerceCdkKind;
     product?: number;
     request_id?: string;
     status?: CommerceCdkStatus;

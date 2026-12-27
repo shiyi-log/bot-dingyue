@@ -15,6 +15,8 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
+from .releases import ReleaseError, installed_release
+
 VERSION_PATTERN = r"[0-9]\.[0-9]\.[0-9]"
 TRANSITIONS = {
     "queued": {"preparing", "failed"},
@@ -114,6 +116,10 @@ class State:
         directory = self.releases / version
         if self.releases.is_symlink() or directory.is_symlink() or not directory.is_dir():
             raise StateError("本地版本目录不可用。")
+        try:
+            installed_release(directory)
+        except ReleaseError as error:
+            raise StateError(str(error)) from None
         return directory
 
     def current_version(self) -> str | None:

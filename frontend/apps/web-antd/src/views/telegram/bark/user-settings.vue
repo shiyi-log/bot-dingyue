@@ -64,7 +64,7 @@ function errorMessage(reason: unknown, writing: boolean) {
         : '请确认机器人已启用并完成身份同步。';
     }
     case 503: {
-      return 'Bark 服务不可用，请在运行设置中核对 Bark 网络调用。';
+      return 'Bark 服务不可用，请联系管理员核对 Bark 联网配置及投递任务。';
     }
     default: {
       return writing

@@ -1,17 +1,18 @@
 #!/usr/bin/env python3
-"""Publish verified Bot release assets for Fuwu to discover on GitHub."""
+"""将已核验的 bot-dingyue 制品发布到独立 GitHub 组织仓库。"""
 
 import argparse
 import hashlib
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
 
 
-REPOSITORY = "shiyi-work/bot"
+PROJECT = "bot-dingyue"
+REPOSITORY = "shiyi-work/bot-dingyue"
 REPOSITORY_API = f"repos/{REPOSITORY}"
-LAST_PERSONAL_VERSION = "2.6.6"
 VERSION = re.compile(r"[0-9]\.[0-9]\.[0-9]")
 VERSION_TAG = re.compile(r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)")
 REVISION = re.compile(r"[0-9a-f]{40}")
@@ -29,7 +30,7 @@ def asset_identity(path: Path) -> tuple[int, str]:
 
 
 def validate_artifacts(directory: Path, version: str, revision: str) -> dict[str, tuple[int, str]]:
-    package = f"bot-python-{version}.tar.gz"
+    package = f"{PROJECT}-python-{version}.tar.gz"
     identities = {
         name: asset_identity(directory / name)
         for name in ("manifest.json", "SHA256SUMS", package)
@@ -40,12 +41,12 @@ def validate_artifacts(directory: Path, version: str, revision: str) -> dict[str
 
     manifest = json.loads((directory / "manifest.json").read_bytes())
     expected = {
-        "project": "bot",
+        "project": PROJECT,
         "repository": REPOSITORY,
         "version": version,
         "tag": f"v{version}",
         "revision": revision,
-        "releaseId": f"bot-v{version}",
+        "releaseId": f"{PROJECT}-v{version}",
         "channel": "stable",
     }
     if (
@@ -148,7 +149,7 @@ class GitHub:
             body={
                 "tag_name": tag,
                 "target_commitish": revision,
-                "name": f"Bot {tag}",
+                "name": f"Bot Dingyue {tag}",
                 "draft": True,
                 "prerelease": False,
                 "generate_release_notes": True,
@@ -212,9 +213,6 @@ def missing_assets(assets: list[dict], expected: dict[str, tuple[int, str]]) -> 
 def publish_release(github: GitHub, directory: Path, version: str, revision: str) -> str:
     if not VERSION.fullmatch(version) or not REVISION.fullmatch(revision):
         raise ReleaseError("需要三段单数字版本及完整 40 位 Git SHA")
-    # 组织仓库的发行列表不含个人仓库历史，Fuwu 已占用的版本号仍须保留。
-    if version <= LAST_PERSONAL_VERSION:
-        raise ReleaseError(f"组织发行版本必须高于 v{LAST_PERSONAL_VERSION}")
     expected = validate_artifacts(directory, version, revision)
     tag = f"v{version}"
     releases = github.releases()
@@ -261,7 +259,7 @@ def publish_release(github: GitHub, directory: Path, version: str, revision: str
     published = github.publish(release_id)
     if published.get("tag_name") != tag or published.get("draft") is not False or published.get("prerelease") is not False:
         raise ReleaseError(f"GitHub 未确认 {tag} 已正式发布")
-    return f"GitHub 已正式发布 {tag}，制品可供 Fuwu 同步"
+    return f"GitHub 已正式发布 {REPOSITORY} {tag}"
 
 
 def main() -> int:
@@ -270,6 +268,8 @@ def main() -> int:
     parser.add_argument("--revision", required=True)
     parser.add_argument("--artifacts", required=True, type=Path)
     args = parser.parse_args()
+    if os.environ.get("GITHUB_REPOSITORY", REPOSITORY) != REPOSITORY:
+        parser.exit(1, f"只允许在 {REPOSITORY} 发布。\n")
     try:
         print(publish_release(GitHub(), args.artifacts, args.version, args.revision))
     except ReleaseError as error:

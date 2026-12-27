@@ -528,8 +528,9 @@ it('保存轮询模块后单独核对网络许可，不能把模块条件满足�
   expect(host.textContent).not.toContain('运行中');
   expect(document.querySelector('.ant-message-success')).toBeNull();
   expect(
-    host.querySelector('.module-runtime a[href="/admin/settings?tab=network"]'),
-  ).not.toBeNull();
+    host.querySelector('.module-runtime a[href="/admin/settings?tab=network"]')
+      ?.textContent,
+  ).toContain('运行设置 → 后台任务');
   expect(request).toHaveBeenLastCalledWith(
     expect.objectContaining({ url: '/network-controls/' }),
   );
@@ -916,7 +917,11 @@ it('菜单、直达和刷新共用模块限制，关闭总览后仍有可达首�
   expect(commerceMenu(['commerce.recharges'], ['recharge'])).toEqual([]);
   expect(
     commerceMenu(['commerce.recharges', 'commerce.orders.read'], ['recharge']),
-  ).toEqual(['/admin/commerce/center', '/admin/commerce/orders']);
+  ).toEqual([
+    '/admin/commerce/center',
+    '/admin/commerce/cdks',
+    '/admin/commerce/orders',
+  ]);
   expect(commerceMenu(['commerce.orders.read'], ['commerce'])).toEqual([]);
   expect(
     createAccessMenus(

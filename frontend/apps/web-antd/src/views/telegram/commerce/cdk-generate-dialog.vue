@@ -41,13 +41,13 @@ import { createRequestId } from './commerce-request-id';
 
 const props = defineProps<{
   bot: number;
-  telegramBotId: null | string;
   kind: CommerceCdkKind;
   product?: Pick<CommerceProduct, 'bot' | 'id' | 'name'>;
+  telegramBotId: null | string;
   verifyOnly?: boolean;
 }>();
 const emit = defineEmits<{
-  close: [];
+  close: [requestId?: string];
 }>();
 
 const auth = useAuthStore();
@@ -67,13 +67,10 @@ const slot = pendingCdk(
 const restored = slot.read();
 const cannotSave =
   '无法保存或核实发码请求编号。请检查当前标签页的会话存储后重新打开。';
-const storageError = shallowRef(
-  restored === undefined
-    ? cannotSave
-    : props.verifyOnly && !restored
-      ? '待核查编号已变化，请关闭并重新打开。'
-      : '',
-);
+const storageError = shallowRef('');
+if (restored === undefined) storageError.value = cannotSave;
+else if (props.verifyOnly && !restored)
+  storageError.value = '待核查编号已变化，请关闭并重新打开。';
 let active = true;
 const allowed = computed(
   () =>
@@ -142,16 +139,13 @@ const validation = computed(() => {
   }
   return '';
 });
-const title = computed(() =>
-  restored
-    ? '核对上次请求'
-    : props.kind === 'product'
-      ? '生成商品码'
-      : '生成充值码',
-);
+const title = computed(() => {
+  if (restored) return '核对上次请求';
+  return props.kind === 'product' ? '生成商品码' : '生成充值码';
+});
 
 function close() {
-  if (!loading.value) emit('close');
+  if (!loading.value) emit('close', requestToCheck.value);
 }
 
 function clearPending(id: string) {
@@ -166,7 +160,8 @@ function acknowledge() {
 }
 
 async function generate() {
-  if (!active || !current.value || locked.value || codes.value.length) return;
+  if (!active || !current.value || locked.value || codes.value.length > 0)
+    return;
   if (validation.value || !props.telegramBotId) {
     error.value = validation.value;
     return;
@@ -206,7 +201,7 @@ async function submit() {
     !current.value ||
     loading.value ||
     !payload ||
-    codes.value.length
+    codes.value.length > 0
   )
     return;
   // 超时后只能在原请求的掩码列表为空时重放。不改变请求号、期限、金额或目标。
@@ -236,19 +231,22 @@ async function submit() {
     batch.value = issued.batch;
     uncertain.value = false;
     clearPending(payload.request_id);
-  } catch (cause) {
+  } catch (error_) {
     if (!active || !current.value) return;
-    const status = cause instanceof BotApiError ? cause.status : undefined;
+    const status = error_ instanceof BotApiError ? error_.status : undefined;
     if (!uncertain.value && [400, 403, 404].includes(status ?? 0)) {
       clearPending(payload.request_id);
-      error.value = botApiErrorMessage(cause, '生成被拒绝，请核对参数及权限。');
+      error.value = botApiErrorMessage(
+        error_,
+        '生成被拒绝，请核对参数及权限。',
+      );
       submitted.value = undefined;
       return;
     }
     conflict.value = [400, 403, 404, 409].includes(status ?? 0);
     uncertain.value = true;
     error.value = botApiErrorMessage(
-      cause,
+      error_,
       '生成结果暂时无法确认。请先核对当前请求，避免重复生成。',
     );
   } finally {
@@ -258,7 +256,7 @@ async function submit() {
 }
 
 async function copyCodes() {
-  if (!current.value || !codes.value.length) return;
+  if (!current.value || codes.value.length === 0) return;
   try {
     await navigator.clipboard.writeText(codes.value.join('\n'));
     message.success('兑换码已复制');
@@ -294,8 +292,8 @@ onBeforeUnmount(() => {
     <p class="mb-3 break-all">
       机器人 #{{ bot }} · Telegram ID {{ telegramBotId ?? '未绑定' }}
       <template v-if="kind === 'product'">
-        · {{ product?.name }} #{{ product?.id }}</template
-      >
+        · {{ product?.name }} #{{ product?.id }}
+      </template>
     </p>
     <Alert
       v-if="storageError"
@@ -304,7 +302,7 @@ onBeforeUnmount(() => {
       type="error"
       :message="storageError"
     />
-    <div v-if="codes.length" class="cdk-result">
+    <div v-if="codes.length > 0" class="cdk-result">
       <Alert
         show-icon
         type="warning"
@@ -322,7 +320,7 @@ onBeforeUnmount(() => {
         readonly
         :value="codes.join('\n')"
         rows="12"
-      />
+      ></textarea>
       <Button @click="copyCodes">复制全部</Button>
     </div>
     <div v-else-if="uncertain && requestToCheck" class="cdk-form">
@@ -339,12 +337,11 @@ onBeforeUnmount(() => {
       <div>
         <template v-if="submitted">本次申请 {{ submitted.count }} 个</template>
         <template v-if="submitted && 'amount' in submitted">
-          · 每个 {{ submitted.amount }} {{ submitted.currency }}</template
-        >
-        <span v-if="checked">
-          · 已查到
-          {{ checked }} 个。明文无法找回，重新生成前请先作废未发出的码。</span
-        >
+          · 每个 {{ submitted.amount }} {{ submitted.currency }}
+        </template>
+        <div v-if="checked">
+          已查到 {{ checked }} 个。明文无法找回，重新生成前请先作废未发出的码。
+        </div>
       </div>
       <Spin v-if="slot.busy()" tip="正在等待上次请求结束" />
       <CdkCodeList
@@ -417,9 +414,9 @@ onBeforeUnmount(() => {
       />
     </div>
     <template #footer>
-      <Button :disabled="loading" @click="close">{{
-        codes.length ? '完成' : uncertain ? '稍后核对' : '取消'
-      }}</Button>
+      <Button :disabled="loading" @click="close">
+        {{ codes.length > 0 ? '完成' : uncertain ? '稍后核对' : '取消' }}
+      </Button>
       <Popconfirm
         v-if="canAcknowledge"
         :title="
@@ -439,10 +436,13 @@ onBeforeUnmount(() => {
         "
         :loading="loading"
         @click="submit"
-        >重试原请求</Button
       >
+        重试原请求
+      </Button>
       <Button
-        v-else-if="!codes.length && !uncertain && !storageError && !verifyOnly"
+        v-else-if="
+          codes.length === 0 && !uncertain && !storageError && !verifyOnly
+        "
         type="primary"
         :disabled="!allowed || !telegramBotId"
         :loading="loading"

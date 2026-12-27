@@ -1,7 +1,7 @@
 import type { CommerceProduct } from '#/api/commerce-products';
 import type { CommerceService } from '#/api/commerce-services';
 
-import { createApp, nextTick, shallowRef } from 'vue';
+import { createApp, defineComponent, h, nextTick, shallowRef } from 'vue';
 
 import { afterEach, assert, beforeEach, expect, it, vi } from 'vitest';
 
@@ -24,6 +24,25 @@ vi.mock('#/store', () => ({
     },
   }),
 }));
+
+// 保留真实弹窗及其事件，关闭过渡，避免卸载后仍异步访问 document.activeElement。
+vi.mock('ant-design-vue', async (importOriginal) => {
+  const ant = await importOriginal<typeof import('ant-design-vue')>();
+  return {
+    ...ant,
+    Modal: defineComponent({
+      inheritAttrs: false,
+      setup(_, { attrs, slots }) {
+        return () =>
+          h(
+            ant.Modal,
+            { ...attrs, maskTransitionName: '', transitionName: '' },
+            slots,
+          );
+      },
+    }),
+  };
+});
 
 const service: CommerceService = {
   id: 8,
@@ -118,8 +137,9 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
   unmount();
+  await nextTick();
   document.body.replaceChildren();
   request.mockReset();
 });
@@ -266,14 +286,17 @@ it('四款跨机器人一次上架，双击只发一次，超时原样重放', a
   for (const node of checks()) node.click();
   await click('批量上架');
   expect(text()).toContain('2 台机器人');
-  const first = Promise.withResolvers<never>();
-  request.mockReturnValueOnce(first.promise);
+  let rejectFirst!: (error: Error) => void;
+  const first = new Promise<never>((_, reject) => {
+    rejectFirst = reject;
+  });
+  request.mockReturnValueOnce(first);
   const confirm = button('确认上架全部');
   assert(confirm);
   confirm.click();
   confirm.click();
   expect(writes()).toHaveLength(1);
-  first.reject(new Error('失去回执'));
+  rejectFirst(new Error('失去回执'));
   request.mockResolvedValueOnce({
     data: { published: [1, 2, 3, 4], replayed: true },
   });

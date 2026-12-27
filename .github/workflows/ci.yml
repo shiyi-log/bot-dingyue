@@ -8,7 +8,7 @@ on:
   workflow_call:
     inputs:
       release_version:
-        description: Numeric Bot version to package after the production build
+        description: Numeric bot-dingyue version to package after the production build
         type: string
         default: ""
 
@@ -23,6 +23,9 @@ env:
   ENABLE_BARK_NETWORK: "0"
   ENABLE_PRIVATE_NOTICE_NETWORK: "0"
   ENABLE_TRON_NETWORK: "0"
+  ENABLE_AWS_LIGHTSAIL_NETWORK: "0"
+  ENABLE_USDT_PRICE_NETWORK: "0"
+  ENABLE_PRICE_888_NETWORK: "0"
 
 jobs:
   backend:
@@ -52,7 +55,7 @@ jobs:
       - name: Run Django tests
         run: uv run --no-sync python manage.py test botcore.tests
 
-      - name: Test Fuwu release tooling
+      - name: Test bot-dingyue release tooling
         run: uv run --no-sync python -m unittest discover -s scripts -p 'test_*fuwu_release.py'
 
       - name: Test managed deployment
@@ -192,21 +195,21 @@ jobs:
       - name: Build Vben
         run: pnpm --filter @vben/web-antd build
 
-      - name: Package the tested revision for Fuwu
+      - name: Package the tested bot-dingyue revision
         if: inputs.release_version
         env:
           RELEASE_VERSION: ${{ inputs.release_version }}
         run: >-
           python3 ../scripts/build_fuwu_release.py
           --version "$RELEASE_VERSION" --revision "$GITHUB_SHA"
-          --frontend-dist apps/web-antd/dist --output "$RUNNER_TEMP/bot-release"
+          --frontend-dist apps/web-antd/dist --output "$RUNNER_TEMP/bot-dingyue-release"
 
       - name: Upload the release assets for the publish job
         if: inputs.release_version
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: bot-fuwu-release
-          path: ${{ runner.temp }}/bot-release/
+          name: bot-dingyue-release
+          path: ${{ runner.temp }}/bot-dingyue-release/
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

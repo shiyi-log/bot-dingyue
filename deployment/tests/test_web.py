@@ -11,6 +11,8 @@ from django.contrib.auth import get_user_model
 from django.db import DatabaseError
 from django.test import Client, TestCase, override_settings
 
+from . import mark_installed
+
 DEPLOYMENT_URL = "/api/deployment/"
 SESSION_URL = "/api/deployment/session/"
 JOBS_URL = "/api/deployment/jobs/"
@@ -32,7 +34,7 @@ class OperatorWebTests(TestCase):
         self.addCleanup(temporary.cleanup)
         self.state = State(Path(temporary.name))
         self.state.initialize()
-        (self.state.releases / "0.8.1").mkdir()
+        mark_installed(self.state.releases / "0.8.1")
         self.state.activate("0.8.1")
         self.enterContext(patch.dict("os.environ", BOT_DEPLOY_ROOT=temporary.name))
         self.source = self.enterContext(patch("bot_deploy.operator.ReleaseSource", autospec=True)).return_value

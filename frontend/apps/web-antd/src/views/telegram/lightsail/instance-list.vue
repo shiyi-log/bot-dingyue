@@ -5,10 +5,11 @@ import type {
   LightsailAction,
   LightsailInstance,
   LightsailOperation,
+  LightsailOperationRecord,
   LightsailScope,
 } from '#/api/lightsail';
 
-import { computed, onBeforeUnmount, onMounted, shallowRef } from 'vue';
+import { computed, onBeforeUnmount, onMounted, shallowRef, watch } from 'vue';
 
 import { Alert, Button, Card, Input, Modal, Table, Tag } from 'ant-design-vue';
 import dayjs from 'dayjs';
@@ -17,10 +18,19 @@ import { botApiErrorMessage } from '#/api/bot-api-error';
 import {
   actOnLightsailInstance,
   getLightsailInstances,
+  getLocalLightsailOperations,
   isUncertainWrite,
+  lightsailRequestId,
+  releaseLightsailOperation,
 } from '#/api/lightsail';
 
 import CreateInstanceModal from './create-instance-modal.vue';
+import {
+  canRelease,
+  finished,
+  operationStates,
+  useLightsailOperations,
+} from './use-lightsail-operations';
 
 const props = defineProps<{ scope: LightsailScope }>();
 const columns: TableColumnsType<LightsailInstance> = [
@@ -56,9 +66,10 @@ const actions = {
 
 const rows = shallowRef<LightsailInstance[]>([]);
 const error = shallowRef('');
-const notice = shallowRef<{ message: string; type: 'info' | 'warning' }>();
+const localError = shallowRef('');
 const loading = shallowRef(false);
 const creating = shallowRef(false);
+const releaseTarget = shallowRef<LightsailOperationRecord>();
 const pending = shallowRef<{
   action: LightsailAction;
   row: LightsailInstance;
@@ -66,22 +77,75 @@ const pending = shallowRef<{
 const confirmName = shallowRef('');
 const saving = shallowRef(false);
 const lifetime = new AbortController();
+const {
+  check,
+  checking,
+  lockedNames,
+  notice,
+  records,
+  stop,
+  sync,
+  track,
+  visibility,
+} = useLightsailOperations(props.scope, reload);
+const excludedNames = computed(() => [
+  ...rows.value.map((row) => row.name),
+  ...lockedNames.value,
+]);
+type Dispatch = Pick<
+  LightsailOperationRecord,
+  'action' | 'name' | 'request_id' | 'submitted_at'
+>;
+let dispatch: Dispatch | undefined;
+let listRequest: AbortController | undefined;
+let reloadOnReturn = false;
 
-async function reload() {
-  if (loading.value || lifetime.signal.aborted) return;
+async function reload(localOnly = false) {
+  if (lifetime.signal.aborted) return;
+  if (visibility.value !== 'visible') {
+    reloadOnReturn = true;
+    return;
+  }
+  listRequest?.abort();
+  const request = new AbortController();
+  listRequest = request;
   loading.value = true;
-  error.value = '';
-  rows.value = [];
+  localError.value = '';
   try {
-    const result = await getLightsailInstances(props.scope, lifetime.signal);
-    if (!lifetime.signal.aborted) rows.value = result.instances;
+    if (!localOnly) {
+      error.value = '';
+      try {
+        const result = await getLightsailInstances(props.scope, request.signal);
+        if (request.signal.aborted) return;
+        rows.value = result.instances;
+        sync(result.operations);
+        return;
+      } catch (error_) {
+        if (request.signal.aborted) return;
+        rows.value = [];
+        error.value = botApiErrorMessage(
+          error_,
+          '读取实例失败，请检查账号权限或稍后重试。',
+        );
+      }
+    }
+    // 凭据失效后仍可核实和解除本地占用，不再轮询 AWS 操作。
+    stop();
+    const result = await getLocalLightsailOperations(
+      props.scope,
+      request.signal,
+    );
+    if (request.signal.aborted) return;
+    sync(result.operations);
+    stop();
   } catch (error_) {
-    error.value = botApiErrorMessage(
+    if (request.signal.aborted) return;
+    localError.value = botApiErrorMessage(
       error_,
-      '读取实例失败，请检查账号权限或稍后重试。',
+      '读取本地操作失败，请刷新重试。',
     );
   } finally {
-    loading.value = false;
+    if (!request.signal.aborted) loading.value = false;
   }
 }
 
@@ -97,7 +161,10 @@ function openAction(identity: string, action: LightsailAction) {
     !row ||
     !identity ||
     !available(row.state).includes(action) ||
-    saving.value
+    loading.value ||
+    lockedNames.value.includes(row.name) ||
+    saving.value ||
+    releaseTarget.value
   )
     return;
   confirmName.value = '';
@@ -108,27 +175,114 @@ const ready = computed(() => {
   const target = pending.value;
   return (
     !!target &&
+    !loading.value &&
+    !lockedNames.value.includes(target.row.name) &&
     rows.value.includes(target.row) &&
     (target.action !== 'delete' || confirmName.value === target.row.name)
   );
 });
 
-function finish(type: 'info' | 'warning', message: string) {
+function finish(
+  type: 'error' | 'info' | 'success' | 'warning',
+  message: string,
+) {
+  if (lifetime.signal.aborted) return;
+  dispatch = undefined;
   pending.value = undefined;
+  releaseTarget.value = undefined;
   creating.value = false;
   saving.value = false;
   notice.value = { type, message };
-  void reload();
+  void reload(!!error.value);
+}
+
+function openRelease(row: LightsailOperationRecord) {
+  if (saving.value || loading.value || checking.value || !canRelease(row))
+    return;
+  confirmName.value = '';
+  releaseTarget.value = row;
+}
+
+const releaseReady = computed(() => {
+  const row = releaseTarget.value;
+  return (
+    !!row &&
+    !loading.value &&
+    records.value.includes(row) &&
+    canRelease(row) &&
+    confirmName.value === row.name
+  );
+});
+
+async function submitRelease() {
+  const row = releaseTarget.value;
+  if (!row || !releaseReady.value || saving.value || lifetime.signal.aborted)
+    return;
+  saving.value = true;
+  stop();
+  try {
+    await releaseLightsailOperation(
+      props.scope,
+      row.request_id,
+      confirmName.value,
+    );
+    if (lifetime.signal.aborted) return;
+    sync([{ ...row, can_release: false, released: true }]);
+    finish('success', `${row.name} 已解除本地占用，AWS 操作结果仍未知。`);
+  } catch (error_) {
+    finish(
+      'warning',
+      botApiErrorMessage(error_, '无法确认解除结果，请刷新实例核对。'),
+    );
+  }
+}
+
+function creatingInstance(request: Pick<Dispatch, 'name' | 'request_id'>) {
+  stop();
+  dispatch = {
+    ...request,
+    action: 'create',
+    submitted_at: new Date().toISOString(),
+  };
+}
+
+function uncertain(message: string) {
+  if (!dispatch || lifetime.signal.aborted) return;
+  track({ ...dispatch, operation_id: '', status: 'Unknown' });
+  finish(
+    'warning',
+    `${message} 请先查询结果或在 AWS 控制台核对，避免重复提交。`,
+  );
 }
 
 function submitted(result: LightsailOperation) {
-  const operation = pending.value
-    ? actions[pending.value.action].label
-    : '创建';
-  finish(
-    'info',
-    `AWS 已受理${operation}请求（${result.operation_id}），请稍后刷新实例确认结果。`,
-  );
+  if (!dispatch || lifetime.signal.aborted) return;
+  if (
+    !result?.operation_id ||
+    !Object.hasOwn(operationStates, result.status) ||
+    result.status === 'Unknown'
+  ) {
+    uncertain('请求结果未知。');
+    return;
+  }
+  const record = {
+    ...dispatch,
+    operation_id: result.operation_id,
+    status: result.status,
+  };
+  track(record);
+  const action =
+    record.action === 'create' ? '创建' : actions[record.action].label;
+  if (record.status === 'Failed') {
+    finish('error', `${record.name} ${action}失败，请在 AWS 控制台核对原因。`);
+  } else if (finished(record)) {
+    finish('success', `${record.name} ${action}已完成。`);
+  } else {
+    finish(
+      'info',
+      `AWS 已受理${action}请求，正在查询 ${record.name} 的操作结果。`,
+    );
+  }
 }
 
 async function submit() {
@@ -136,6 +290,13 @@ async function submit() {
   if (!target || !ready.value || saving.value || lifetime.signal.aborted)
     return;
   saving.value = true;
+  stop();
+  dispatch = {
+    action: target.action,
+    name: target.row.name,
+    request_id: lightsailRequestId(),
+    submitted_at: new Date().toISOString(),
+  };
   try {
     submitted(
       await actOnLightsailInstance(
@@ -143,18 +304,41 @@ async function submit() {
         target.row,
         target.action,
         confirmName.value,
+        dispatch.request_id,
       ),
     );
   } catch (error_) {
-    const fallback = isUncertainWrite(error_)
-      ? '请求结果未知，请核对云端状态后再操作。'
-      : '提交失败，请核对最新实例信息。';
-    finish('warning', botApiErrorMessage(error_, fallback));
+    if (isUncertainWrite(error_)) {
+      uncertain(botApiErrorMessage(error_, '请求结果未知。'));
+    } else {
+      finish(
+        'warning',
+        botApiErrorMessage(error_, '提交失败，请核对最新实例信息。'),
+      );
+    }
   }
 }
 
+// 标签隐藏时丢弃在途的实例快照，只在恢复后补读被中断的查询。
+watch(
+  visibility,
+  (state) => {
+    if (state !== 'visible' && loading.value) {
+      listRequest?.abort();
+      loading.value = false;
+      reloadOnReturn = true;
+    } else if (state === 'visible' && reloadOnReturn) {
+      reloadOnReturn = false;
+      void reload(!!error.value);
+    }
+  },
+  { flush: 'sync' },
+);
 onMounted(reload);
-onBeforeUnmount(() => lifetime.abort());
+onBeforeUnmount(() => {
+  lifetime.abort();
+  listRequest?.abort();
+});
 </script>
 
 <template>
@@ -163,10 +347,23 @@ onBeforeUnmount(() => lifetime.abort());
       <div class="management-toolbar">
         <h2>实例列表</h2>
         <div class="management-toolbar-actions">
-          <Button :loading="loading" @click="reload">刷新实例</Button>
+          <Button
+            :loading="loading"
+            :disabled="saving || creating || !!pending || !!releaseTarget"
+            @click="reload()"
+          >
+            刷新实例
+          </Button>
           <Button
             type="primary"
-            :disabled="loading || !!error"
+            :disabled="
+              loading ||
+              !!error ||
+              saving ||
+              creating ||
+              !!pending ||
+              !!releaseTarget
+            "
             @click="creating = true"
           >
             新建实例
@@ -239,7 +436,13 @@ onBeforeUnmount(() => lifetime.abort());
             type="link"
             size="small"
             :danger="action === 'delete'"
-            :disabled="saving || !record.identity"
+            :disabled="
+              saving ||
+              loading ||
+              !!releaseTarget ||
+              !record.identity ||
+              lockedNames.includes(record.name)
+            "
             @click="openAction(record.identity, action)"
           >
             {{ actions[action].label }}
@@ -250,13 +453,142 @@ onBeforeUnmount(() => lifetime.abort());
     </Table>
   </Card>
 
+  <Card v-if="records.length > 0 || error" class="mt-4">
+    <template #title>
+      <div class="management-toolbar">
+        <h2>最近操作</h2>
+        <small>{{ scope.account.name }} · {{ scope.region }}</small>
+        <Button
+          v-if="error"
+          :loading="loading"
+          :disabled="saving || !!releaseTarget"
+          @click="reload(true)"
+        >
+          刷新本地记录
+        </Button>
+      </div>
+    </template>
+    <Alert v-if="localError" :message="localError" type="warning" show-icon />
+    <small v-else-if="error">
+      仅显示本地记录。请先到 AWS 控制台核实，等待期结束后刷新本地记录。
+    </small>
+    <ol class="m-0 list-none p-0" aria-label="最近操作">
+      <li
+        v-for="record in records"
+        :key="record.request_id"
+        class="operation-row"
+      >
+        <div class="min-w-0">
+          <strong class="break-all">{{ record.name }}</strong>
+          <small>
+            {{
+              record.action === 'create' ? '创建' : actions[record.action].label
+            }}
+            · {{ dayjs(record.submitted_at).format('YYYY-MM-DD HH:mm:ss') }}
+          </small>
+        </div>
+        <div class="min-w-0 text-sm">
+          <small>请求编号 · {{ record.request_id }}</small>
+          <small v-if="record.operation_id">
+            AWS 操作编号 · {{ record.operation_id }}
+          </small>
+        </div>
+        <div class="flex flex-wrap items-center gap-1">
+          <Tag :color="operationStates[record.status][1]">
+            {{ operationStates[record.status][0] }}
+          </Tag>
+          <Tag v-if="record.status === 'Unknown' && record.released === true">
+            已解除占用
+          </Tag>
+          <Button
+            v-else-if="!error && !finished(record)"
+            size="small"
+            type="link"
+            :loading="checking === record.request_id"
+            :disabled="
+              !!checking || saving || creating || !!pending || !!releaseTarget
+            "
+            @click="check(record)"
+          >
+            查询结果
+          </Button>
+          <Button
+            v-if="canRelease(record)"
+            size="small"
+            type="link"
+            danger
+            :disabled="
+              loading ||
+              !!localError ||
+              !!checking ||
+              saving ||
+              creating ||
+              !!pending ||
+              !!releaseTarget
+            "
+            @click="openRelease(record)"
+          >
+            解除占用
+          </Button>
+        </div>
+      </li>
+    </ol>
+  </Card>
+
   <CreateInstanceModal
     v-if="creating"
     :scope="scope"
+    :excluded-names="excludedNames"
     @cancel="creating = false"
+    @dispatch="creatingInstance"
     @submitted="submitted"
-    @uncertain="(reason) => finish('warning', reason)"
+    @uncertain="uncertain"
   />
+  <Modal
+    v-if="releaseTarget"
+    open
+    title="解除本地占用"
+    :closable="!saving"
+    :keyboard="!saving"
+    :mask-closable="false"
+    cancel-text="取消"
+    ok-text="确认解除"
+    :ok-button-props="{ danger: true, disabled: !releaseReady }"
+    :cancel-button-props="{ disabled: saving }"
+    :confirm-loading="saving"
+    @cancel="!saving && (releaseTarget = undefined)"
+    @ok="submitRelease"
+  >
+    <div class="grid gap-3 py-2">
+      <p class="break-all">
+        {{ scope.account.name }} · #{{ scope.account.id }} / {{ scope.region }}
+      </p>
+      <strong class="break-all">
+        {{
+          releaseTarget.action === 'create'
+            ? '创建'
+            : actions[releaseTarget.action].label
+        }}
+        · {{ releaseTarget.name }}
+      </strong>
+      <small>请求编号 · {{ releaseTarget.request_id }}</small>
+      <Alert
+        type="warning"
+        message="仅解除本地占用，不会重发或取消 AWS 操作。"
+        description="请先在 AWS 控制台核实原请求已结束或未执行。若仍在处理中，解除后再次提交可能产生重复操作或费用。"
+        show-icon
+      />
+      <label class="grid gap-1">
+        已在 AWS 控制台核实，输入完整实例名称以确认解除
+        <Input
+          v-model:value="confirmName"
+          :disabled="saving"
+          aria-label="解除占用实例名称"
+          autocomplete="off"
+        />
+      </label>
+    </div>
+  </Modal>
   <Modal
     v-if="pending"
     open
@@ -276,8 +608,10 @@ onBeforeUnmount(() => lifetime.abort());
       <p class="break-all">
         {{ scope.account.name }} · #{{ scope.account.id }} / {{ scope.region }}
       </p>
-      <strong class="break-all">{{ pending.row.name }} ·
-        {{ pending.row.public_ip || pending.row.zone }}</strong>
+      <strong class="break-all">
+        {{ pending.row.name }} ·
+        {{ pending.row.public_ip || pending.row.zone }}
+      </strong>
       <Alert
         type="warning"
         :message="actions[pending.action].warning"
@@ -297,6 +631,25 @@ onBeforeUnmount(() => lifetime.abort());
 </template>
 
 <style scoped>
+.operation-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(200px, 2fr) 240px;
+  gap: 12px;
+  align-items: center;
+  padding-block: 12px;
+}
+
+.operation-row + .operation-row {
+  border-top: 1px solid var(--ant-color-border-secondary, #80808035);
+}
+
+@media (max-width: 820px) {
+  .operation-row {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+}
+
 small {
   display: block;
   color: var(--bot-muted);

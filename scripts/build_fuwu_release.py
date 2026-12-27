@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the Bot archive and metadata that Fuwu imports from GitHub Releases."""
+"""生成 bot-dingyue 的 GitHub 发行包、清单和校验文件。"""
 
 from __future__ import annotations
 
@@ -19,8 +19,8 @@ import tempfile
 import tomllib
 
 
-PROJECT = "bot"
-REPOSITORY = "shiyi-work/bot"
+PROJECT = "bot-dingyue"
+REPOSITORY = "shiyi-work/bot-dingyue"
 VERSION_RE = re.compile(r"[0-9]\.[0-9]\.[0-9]")
 REVISION_RE = re.compile(r"[0-9a-f]{40}")
 PATH_PART_RE = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.@+-]*")
@@ -157,9 +157,9 @@ def build_release(
     with tempfile.TemporaryDirectory(prefix=".bot-release-", dir=output.parent) as temporary:
         staging = Path(temporary) / "release"
         staging.mkdir()
-        asset_name = f"bot-python-{version}.tar.gz"
+        asset_name = f"{PROJECT}-python-{version}.tar.gz"
         bundle = staging / asset_name
-        write_archive(bundle, f"bot-{version}", files)
+        write_archive(bundle, f"{PROJECT}-{version}", files)
         with bundle.open("rb") as archive:
             checksum = hashlib.file_digest(archive, "sha256").hexdigest()
         sums = f"{checksum}  {asset_name}\n".encode()
@@ -172,7 +172,7 @@ def build_release(
             "version": version,
             "tag": f"v{version}",
             "revision": revision,
-            "releaseId": f"bot-v{version}",
+            "releaseId": f"{PROJECT}-v{version}",
             "publishedAt": published_at,
             "draft": False,
             "prerelease": False,

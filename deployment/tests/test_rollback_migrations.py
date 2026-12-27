@@ -135,13 +135,29 @@ class MaintenanceMigrationTests(TransactionTestCase):
 
 
 class SmokeScenarioTests(SimpleTestCase):
+    def test_first_baseline_only_uses_the_initial_commit_of_complete_history(self):
+        with (
+            patch.object(docker_smoke.subprocess, "check_output", side_effect=[
+                "true", "false", "a" * 40 + "\n" + "b" * 40, "false", "a" * 40,
+            ]),
+            patch.object(docker_smoke, "candidate_release") as synthetic,
+        ):
+            args = Path("tmp"), Path("fixture"), Path("dist"), "0.0.0"
+            with self.assertRaisesMessage(RuntimeError, "完整的 Git 历史"):
+                docker_smoke.tagged_release(*args)
+            with self.assertRaisesMessage(RuntimeError, "唯一的冒烟基线"):
+                docker_smoke.tagged_release(*args)
+            synthetic.assert_not_called()
+            docker_smoke.tagged_release(*args)
+            synthetic.assert_called_once_with(*args, revision="a" * 40)
+
     def test_candidate_must_match_the_committed_version(self):
         with (
             patch.object(docker_smoke.subprocess, "check_output", side_effect=[
                 "a" * 40, '[project]\nversion = "1.3.0"',
             ]),
             patch.object(docker_smoke, "candidate_release") as synthetic,
-            self.assertRaisesMessage(RuntimeError, "与冒烟候选 2.7.8 不一致"),
+            self.assertRaisesMessage(RuntimeError, "与冒烟候选 0.0.1 不一致"),
         ):
             docker_smoke.smoke_candidate(Path("tmp"), Path("fixture"), Path("dist"), {})
         synthetic.assert_not_called()
@@ -177,6 +193,7 @@ class SmokeScenarioTests(SimpleTestCase):
                 self.assertEqual(options["env"]["BOT_SMOKE_REVIEW_ORDER"], "RCL42")
                 versions.append((original, target, scenario))
                 catalog = json.loads((fixture_root / "versions.json").read_text())
+                self.assertEqual(catalog["project"], "bot-dingyue")
                 available = [row["version"] for row in catalog["versions"]]
                 self.assertIn(original, available)
                 self.assertIn(target, available)
@@ -209,11 +226,11 @@ class SmokeScenarioTests(SimpleTestCase):
 
     def test_candidate_browser_round_trip_stays_on_the_new_schema(self):
         self.assertEqual(self.browser_round_trip(image="smoke:local"), [
-            ("2.7.7", "2.7.8", "upgrade"),
-            ("2.7.8", "2.7.9", "switch"),
-            ("2.7.8", "2.7.7", "incompatible"),
-            ("2.7.8", "2.8.0", "corrupt"),
-            ("2.7.8", "2.8.1", "migration"),
+            ("0.0.0", "0.0.1", "upgrade"),
+            ("0.0.1", "0.0.2", "switch"),
+            ("0.0.1", "0.0.0", "incompatible"),
+            ("0.0.1", "0.0.3", "corrupt"),
+            ("0.0.1", "0.0.4", "migration"),
         ])
 
     def test_historical_upgrade_and_rollback_matrices(self):

@@ -189,7 +189,7 @@ onActivated(() => {
       <template #message>
         {{
           hasActiveSuperuser
-            ? '修改网络设置需要登录超级管理员账号'
+            ? '修改员工授权或节点与通知参数需要登录超级管理员账号'
             : '创建首个超级管理员'
         }}
       </template>
@@ -208,7 +208,7 @@ onActivated(() => {
               query: { redirect: '/admin/settings?tab=network' },
             }"
           >
-            登录超级管理员并前往网络调用
+            登录超级管理员并前往后台任务
           </RouterLink>
         </template>
       </template>

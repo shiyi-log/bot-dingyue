@@ -1,5 +1,9 @@
 <script lang="ts" setup>
-import type { CommerceCdkCode, CommerceCdkStatus } from '#/api/commerce-cdks';
+import type {
+  CommerceCdkCode,
+  CommerceCdkKind,
+  CommerceCdkStatus,
+} from '#/api/commerce-cdks';
 
 import { computed, onBeforeUnmount, shallowRef, watch } from 'vue';
 
@@ -27,8 +31,10 @@ import { formatCommerceTime } from './commerce-display';
 
 const props = defineProps<{
   bot: number;
+  issuedRequestId?: string;
   productId?: number;
   requestId?: string;
+  scope?: 'all' | CommerceCdkKind;
   telegramBotId: null | string;
 }>();
 const emit = defineEmits<{
@@ -40,10 +46,16 @@ const canRead = computed(
   () => auth.session?.user?.id === viewer && auth.can('commerce.orders.read'),
 );
 const canRevoke = computed(() => canRead.value && auth.can('commerce.orders'));
-const kind = computed(() =>
-  props.productId === undefined ? 'recharge' : 'product',
-);
-const label = computed(() => (kind.value === 'product' ? '商品码' : '充值码'));
+// 商品、充值和异常请求核查弹窗仍限定原目标，只有统一管理页可跨类型查询。
+const kind = computed(() => {
+  if (props.productId !== undefined) return 'product';
+  if (props.requestId || !props.scope) return 'recharge';
+  return props.scope === 'all' ? undefined : props.scope;
+});
+const label = computed(() => {
+  if (props.scope) return '卡密';
+  return kind.value === 'product' ? '商品码' : '充值码';
+});
 const statusOptions = [
   { label: '未兑换', value: 'active', color: 'success' },
   { label: '已过期', value: 'expired', color: 'default' },
@@ -61,9 +73,14 @@ let session = 0;
 function matchesTarget(item: CommerceCdkCode) {
   return (
     item.bot === props.bot &&
-    item.kind === kind.value &&
+    (!kind.value || item.kind === kind.value) &&
     (!props.requestId || item.telegram_bot_id === props.telegramBotId) &&
-    item.product === (props.productId ?? null)
+    (item.kind === 'product'
+      ? Number.isSafeInteger(item.product) &&
+        item.product !== null &&
+        item.product > 0 &&
+        (props.productId === undefined || item.product === props.productId)
+      : item.kind === 'recharge' && item.product === null)
   );
 }
 
@@ -124,25 +141,27 @@ function changePage(next: number) {
   return refresh();
 }
 
-function reset() {
-  session++;
-  pending.value = '';
-  revokeError.value = '';
-  requestFilter.value = '';
-  status.value = undefined;
-  void search();
-}
-
+// 同一机器人下，切换卡种和商品时保留手动输入的筛选条件及进行中的作废操作。
+const context = computed(() => [
+  props.bot,
+  props.telegramBotId,
+  props.requestId,
+  props.issuedRequestId,
+  canRead.value,
+  canRevoke.value,
+]);
 watch(
-  [
-    () => props.bot,
-    () => props.telegramBotId,
-    () => props.productId,
-    () => props.requestId,
-    canRead,
-    canRevoke,
-  ],
-  reset,
+  [context, () => props.scope, () => props.productId],
+  ([current], [previous]) => {
+    if (current !== previous || !props.scope) {
+      session++;
+      pending.value = '';
+      revokeError.value = '';
+      requestFilter.value = props.issuedRequestId ?? '';
+      status.value = undefined;
+    }
+    void search();
+  },
   { immediate: true },
 );
 
@@ -176,18 +195,22 @@ async function revoke(item: CommerceCdkCode) {
   try {
     const result = await revokeCommerceCdkApi(item.id, props.bot);
     if (owner !== session) return;
+    // 等待期间管理员可以切换卡种或商品，回执始终按提交时的兑换码核验。
     if (
-      !matchesTarget(result) ||
+      result.bot !== item.bot ||
       result.id !== item.id ||
+      result.kind !== item.kind ||
+      result.product !== item.product ||
+      result.telegram_bot_id !== item.telegram_bot_id ||
       result.status !== 'revoked'
     ) {
       throw new BotApiError(undefined, '作废结果与所选兑换码不一致。');
     }
     message.success('兑换码已作废');
-  } catch (cause) {
+  } catch (error) {
     if (owner !== session) return;
     revokeError.value = botApiErrorMessage(
-      cause,
+      error,
       '未能确认作废结果，请核对最新状态。',
     );
   } finally {
@@ -206,10 +229,11 @@ async function revoke(item: CommerceCdkCode) {
         <span class="break-all">请求编号 {{ requestId }}</span>
       </template>
       <template v-else>
+        <slot name="filters"></slot>
         <Select
           v-model:value="status"
           allow-clear
-          :aria-label="label + '状态'"
+          :aria-label="`${label}状态`"
           class="w-32"
           placeholder="全部状态"
           :options="statusOptions"
@@ -226,9 +250,9 @@ async function revoke(item: CommerceCdkCode) {
         />
         <Button @click="search">查询</Button>
       </template>
-      <Button :loading="loading" @click="queryError ? search() : refresh()"
-        >刷新</Button
-      >
+      <Button :loading="loading" @click="queryError ? search() : refresh()">
+        刷新
+      </Button>
     </div>
     <Alert
       v-if="revokeError"
@@ -253,14 +277,14 @@ async function revoke(item: CommerceCdkCode) {
         botApiErrorMessage(failure.cause, '兑换码加载失败，请刷新重试。')
       "
     />
-    <Spin v-else-if="loading && !items.length" class="block py-8" />
+    <Spin v-else-if="loading && items.length === 0" class="block py-8" />
     <Empty
-      v-else-if="!items.length"
+      v-else-if="items.length === 0"
       :image="Empty.PRESENTED_IMAGE_SIMPLE"
       :description="
         requestId
           ? '暂未查到该批次，请稍后刷新核对。'
-          : '暂无符合条件的' + label
+          : `暂无符合条件的${label}`
       "
     />
     <Table
@@ -269,7 +293,7 @@ async function revoke(item: CommerceCdkCode) {
       :data-source="items"
       :loading="loading"
       :pagination="false"
-      :scroll="{ x: 830 }"
+      :scroll="{ x: scope ? 920 : 830 }"
       row-key="id"
     >
       <Table.Column key="code" title="兑换码 / 批次">
@@ -280,9 +304,24 @@ async function revoke(item: CommerceCdkCode) {
           </div>
         </template>
       </Table.Column>
-      <Table.Column key="target" :title="productId ? '商品' : '币种与金额'">
+      <Table.Column v-if="scope" key="kind" title="类型">
         <template #default="{ record }">
-          <template v-if="productId">{{ record.product_name }}</template>
+          <Tag :color="record.kind === 'product' ? 'blue' : 'cyan'">
+            {{ record.kind === 'product' ? '商品码' : '充值码' }}
+          </Tag>
+        </template>
+      </Table.Column>
+      <Table.Column
+        key="target"
+        :title="scope ? '商品 / 金额' : productId ? '商品' : '币种与金额'"
+      >
+        <template #default="{ record }">
+          <template v-if="record.kind === 'product'">
+            {{ record.product_name }}
+            <div v-if="scope" class="text-muted-foreground text-xs">
+              商品 #{{ record.product }}
+            </div>
+          </template>
           <template v-else>{{ record.amount }} {{ record.currency }}</template>
           <div
             v-if="record.telegram_bot_id !== telegramBotId"
@@ -311,9 +350,9 @@ async function revoke(item: CommerceCdkCode) {
         </template>
       </Table.Column>
       <Table.Column key="created" title="生成时间（北京）">
-        <template #default="{ record }">{{
-          formatCommerceTime(record.created_at, 'YYYY-MM-DD HH:mm:ss')
-        }}</template>
+        <template #default="{ record }">
+          {{ formatCommerceTime(record.created_at, 'YYYY-MM-DD HH:mm:ss') }}
+        </template>
       </Table.Column>
       <Table.Column key="expires" title="过期时间（北京）">
         <template #default="{ record }">
@@ -328,13 +367,9 @@ async function revoke(item: CommerceCdkCode) {
         <template #default="{ record }">
           <Popconfirm
             v-if="record.status === 'active'"
-            :title="
-              '确认作废批次 #' +
-              record.batch +
-              ' 中尾号为 ' +
-              record.code_suffix +
-              ' 的兑换码？'
-            "
+            :title="`确认作废批次 #${record.batch} 中尾号为 ${
+              record.code_suffix
+            } 的兑换码？`"
             ok-text="确认作废"
             cancel-text="取消"
             :disabled="loading || !!pending"

@@ -20,6 +20,8 @@ from unittest.mock import Mock, patch
 from bot_deploy import handoff, runtime
 from bot_deploy.state import State, StateError
 
+from . import mark_installed
+
 
 APP = """
 import json
@@ -113,12 +115,13 @@ class WebHandoffTests(unittest.TestCase):
             executable = release / ".venv/bin/python"
             executable.parent.mkdir(parents=True)
             executable.symlink_to(sys.executable)
+            mark_installed(release)
         self.state.activate(self.old.name)
 
         # 子进程复用真实的就绪钩子，测试应用不加载站点配置、数据库或外部网络。
         package = self.root / "bot_deploy"
         package.mkdir()
-        for name in ("__init__.py", "state.py", "handoff.py"):
+        for name in ("__init__.py", "state.py", "releases.py", "handoff.py"):
             shutil.copyfile(Path(runtime.__file__).with_name(name), package / name)
         (package / "web.py").write_text(APP)
         with patch.dict(os.environ, {

@@ -11,6 +11,29 @@ import {
   getTelegramBotButtonsApi,
 } from '#/api/telegram-bots';
 
+const readingButtons = {
+  checkin: {
+    hint: '私聊签到，每天随机获得 1–5 积分，北京时间 04:00 重置。也可发送 /checkin。',
+    label: '每日签到',
+  },
+  points: {
+    hint: '在私聊查看积分余额和积分订阅到期时间。也可发送 /points。',
+    label: '我的积分',
+  },
+  redeem: {
+    hint: '在私聊预览兑换，用户本人确认后扣除 100 积分，开通或续订 10 天。也可发送 /redeem。',
+    label: '积分兑换',
+  },
+  subscribe: {
+    hint: '在私聊查看免费、积分、付费三种阅读权限及可购买的套餐。也可发送 /subscribe。',
+    label: '阅读订阅',
+  },
+};
+
+export function isReadingButton(module: TelegramBotButtonModule) {
+  return Object.hasOwn(readingButtons, module);
+}
+
 export const buttonModules: Record<
   TelegramBotButtonModule,
   { hint?: string; label: string }
@@ -24,6 +47,7 @@ export const buttonModules: Record<
     hint: '点击后显示回调文案和子按钮。保存后，可将其他按钮的上级设为此菜单。',
     label: '自定义菜单',
   },
+  ...readingButtons,
   tron_monitor: {
     hint: '在私聊打开地址监控菜单。下方可配置内置按钮及「888价格监听」下的功能。',
     label: '地址监控',
@@ -128,28 +152,36 @@ export function buttonAvailable(
   module: TelegramBotButtonModule,
   enabled: (key: string) => boolean,
 ) {
+  if (isReadingButton(module)) return enabled('reading');
   switch (module) {
     case '':
     case 'menu':
-    case 'preset':
+    case 'preset': {
       return enabled('buttons');
-    case 'balance':
+    }
+    case 'balance': {
       return enabled('profile') && enabled('commerce');
+    }
     case 'channel_id':
     case 'group_id':
-    case 'user_id':
+    case 'user_id': {
       return enabled('id_query');
+    }
     case 'price_888_floor':
     case 'price_888_mine':
     case 'price_888_rate':
-    case 'tron_price_888':
+    case 'tron_price_888': {
       return enabled('price_888');
-    case 'shop':
+    }
+    case 'shop': {
       return enabled('commerce');
-    case 'tron_bark':
+    }
+    case 'tron_bark': {
       return enabled('bark');
-    default:
+    }
+    default: {
       return enabled(module.startsWith('tron_') ? 'tron' : module);
+    }
   }
 }
 

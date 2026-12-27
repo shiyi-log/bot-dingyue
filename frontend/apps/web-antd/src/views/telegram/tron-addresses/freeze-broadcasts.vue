@@ -108,8 +108,8 @@ onBeforeUnmount(addresses.reset);
       余额，私聊备注不会公开。绑定前请确认机器人令牌可用且与当前机器人身份一致。
     </p>
     <p v-if="!settings.broadcast_available" class="hint">
-      请在 <NetworkSettingsLink /> 开启 Telegram Bot API 并确认 TRON
-      通知投递进程已运行。
+      请确认 Telegram Bot API 允许联网，并在 <NetworkSettingsLink /> 核对 TRON
+      通知投递进程的运行状态。
     </p>
     <p v-if="groupOptions.length === 0" class="hint">
       暂无可选群组，请确认机器人已启用且收到过目标群的消息。

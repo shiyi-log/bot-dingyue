@@ -10,12 +10,14 @@ from unittest.mock import Mock, patch
 from bot_deploy.bridge import Bridge, create_application
 from bot_deploy.state import State, StateError
 
+from . import mark_installed
+
 
 class BridgeTests(TestCase):
     def setUp(self):
         self.state = State(Path(self.enterContext(TemporaryDirectory())))
         self.state.initialize()
-        (self.state.releases / "2.6.8").mkdir()
+        mark_installed(self.state.releases / "2.6.8")
         self.state.activate("2.6.8")
 
     def test_image_reservation_blocks_only_new_jobs_and_other_bridges(self):

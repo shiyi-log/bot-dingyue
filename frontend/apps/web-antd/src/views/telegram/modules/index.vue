@@ -311,7 +311,7 @@ onBeforeUnmount(() => {
     <template #description>
       <p>
         机器人编辑、启动和停止始终保留。业务模块开关影响所有账号和机器人，关闭后保留配置和历史记录。
-        模块条件只反映开关与依赖。网络许可和任务心跳请查看
+        模块条件只反映开关与依赖。任务心跳请查看
         <NetworkSettingsLink />。
         <template v-if="!auth.can('settings.manage')">
           当前账号无运行设置权限，请联系管理员核对。
@@ -486,8 +486,8 @@ onBeforeUnmount(() => {
       <p>{{ pending?.description }}</p>
       <template v-if="resumingDelivery">
         <p>
-          条件满足后可能继续投递旧消息。请先核对待发记录。如需先检查再放行，请先在
-          <NetworkSettingsLink /> 暂停 Telegram Bot API。
+          条件满足后可能继续投递旧消息。请先核对待发记录。如需暂停投递，请联系管理员检查
+          Telegram Bot API 联网配置。
         </p>
         <p v-if="network">
           最近读取的全系统单发与群发待发合计

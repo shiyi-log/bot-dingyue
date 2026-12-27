@@ -413,10 +413,9 @@ const resuming = useBotListAutoRefresh(refresh, cancelRefresh);
     <details class="bot-runtime-note">
       <summary>机器人如何应用启停与令牌变更</summary>
       <p>
-        启停按钮保存配置。请在模块管理开启机器人轮询与投递，在
-        <NetworkSettingsLink />
-        开启 Telegram Bot
-        API，并核对令牌。单机身份校验与首次拉取成功后才显示轮询中。停止后，在途请求可能先完成。
+        启停按钮保存配置。请在模块管理开启机器人轮询与投递，确认令牌及 Telegram
+        Bot API 联网配置，并在 <NetworkSettingsLink />
+        核对轮询进程。单机身份校验与首次拉取成功后才显示轮询中。停止后，在途请求可能先完成。
       </p>
     </details>
 

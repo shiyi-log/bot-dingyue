@@ -15,11 +15,11 @@ from urllib.response import addinfourl
 
 from bot_deploy.releases import ReleaseError, ReleaseSource
 
-BASE_URL = "http://release-fixture/api/downloads/bot"
-VERSION = "2.6.7"
+BASE_URL = "http://release-fixture/api/downloads/bot-dingyue"
+VERSION = "0.0.1"
 REVISION = "d" * 40
 SOURCE = "heyue-release-storage"
-NAME = f"bot-python-{VERSION}.tar.gz"
+NAME = f"bot-dingyue-python-{VERSION}.tar.gz"
 RECHARGE_REVIEW_TEMPLATE = "botcore/templates/admin/botcore/shoprechargerequest/review.html"
 
 
@@ -31,7 +31,7 @@ def encode(document):
     return json.dumps(document).encode()
 
 
-def create_archive(*, version=VERSION, project_version=None, extra_entries=(), extra_files=None):
+def create_archive(*, root="bot-dingyue", version=VERSION, project_version=None, extra_entries=(), extra_files=None):
     project_version = project_version or version
     files = {
         "LICENSE": b"bot",
@@ -50,7 +50,7 @@ def create_archive(*, version=VERSION, project_version=None, extra_entries=(), e
     result = io.BytesIO()
     with tarfile.open(fileobj=result, mode="w:gz") as archive:
         for name, body in files.items():
-            member = tarfile.TarInfo(f"bot-{version}/{name}")
+            member = tarfile.TarInfo(f"{root}-{version}/{name}")
             member.size = len(body)
             archive.addfile(member, io.BytesIO(body))
         for member in extra_entries:
@@ -58,15 +58,15 @@ def create_archive(*, version=VERSION, project_version=None, extra_entries=(), e
     return result.getvalue()
 
 
-def fuwu_documents(archive, *, version=VERSION, repository="shiyi-work/bot"):
-    name = f"bot-python-{version}.tar.gz"
-    base = {"project": "bot", "channel": "stable", "schemaVersion": 1}
-    prefix = f"releases/bot/v{version}"
+def fuwu_documents(archive, *, version=VERSION, repository="shiyi-work/bot-dingyue"):
+    name = f"bot-dingyue-python-{version}.tar.gz"
+    base = {"project": "bot-dingyue", "channel": "stable", "schemaVersion": 1}
+    prefix = f"releases/bot-dingyue/v{version}"
     release = {
         "version": version,
         "tag": f"v{version}",
         "revision": REVISION,
-        "releaseId": f"bot-v{version}",
+        "releaseId": f"bot-dingyue-v{version}",
         "manifestKey": f"{prefix}/manifest.json",
         "publishedAt": "2026-12-09T20:36:14Z",
     }
@@ -151,8 +151,8 @@ class ReleaseSourceTests(unittest.TestCase):
             ],
         )
 
-    def test_unrecognized_and_unpinned_personal_manifests_are_rejected_before_download(self):
-        for repository in ("shiyi-log/bot", "another/bot", "shiyi-work/other"):
+    def test_foreign_repositories_are_rejected_before_download(self):
+        for repository in ("shiyi-work/bot", "shiyi-log/bot", "shiyi-log/bot-dingyue", "another/bot", "shiyi-work/other"):
             with self.subTest(repository=repository):
                 self.install_fixture(fuwu_documents(create_archive(), repository=repository))
                 with self.assertRaisesRegex(ReleaseError, "清单身份"):
@@ -160,32 +160,33 @@ class ReleaseSourceTests(unittest.TestCase):
                 self.assertEqual(self.opener.paths, ["stable/latest.json", f"{VERSION}/manifest.json"])
                 self.assertFalse(self.target.exists())
 
-    def test_rejects_unregistered_or_reissued_historical_versions(self):
-        for version in ("2.5.9", "2.6.6"):
-            for repo in ("shiyi-work/bot", "shiyi-log/bot"):
-                with self.subTest(version=version, repository=repo):
-                    docs = fuwu_documents(create_archive(version=version), version=version, repository=repo)
-                    self.install_fixture(docs)
-                    with self.assertRaisesRegex(ReleaseError, "历史清单"):
-                        self.source.latest()
-                    with self.assertRaisesRegex(ReleaseError, "历史清单"):
-                        self.source.versions()
-                    self.assertFalse(self.target.exists())
+    def test_old_project_and_release_identifiers_are_rejected_before_download(self):
+        self.assertEqual(ReleaseSource().base_url, "https://fuwu.ylwg.me/api/downloads/bot-dingyue")
+        for key, value in (
+            ("project", "bot"),
+            ("releaseId", f"bot-v{VERSION}"),
+            ("manifestKey", f"releases/bot/v{VERSION}/manifest.json"),
+        ):
+            with self.subTest(key=key):
+                docs = fuwu_documents(create_archive())
+                pointer = json.loads(docs["stable/latest.json"])
+                listing = json.loads(docs["versions.json"])
+                pointer[key] = value
+                (listing if key == "project" else listing["versions"][0])[key] = value
+                docs["stable/latest.json"] = encode(pointer)
+                docs["versions.json"] = encode(listing)
+                self.install_fixture(docs)
+                with self.assertRaises(ReleaseError):
+                    self.source.latest()
+                with self.assertRaises(ReleaseError):
+                    self.source.versions()
+                self.assertEqual(self.opener.paths, ["stable/latest.json", "versions.json"])
 
-    def test_old_repository_requires_exact_version_and_manifest_digest(self):
-        version = "2.6.6"
-        original = fuwu_documents(create_archive(version=version), version=version, repository="shiyi-log/bot")
-        original_hash = digest(original[f"{version}/manifest.json"])
-        with patch.dict("bot_deploy.releases.LEGACY_MANIFEST_SHA256", {version: original_hash}):
-            self.install_fixture(original)
-            self.source.materialize(self.source.versions()[0], self.target)
-            self.assertTrue((self.target / "frontend-dist/index.html").is_file())
-
-            # 即使目录与替换的制品自洽，历史版本也只能安装原清单。
-            changed = create_archive(version=version, extra_files={"botcore/changed.py": b"# changed"})
-            self.install_fixture(fuwu_documents(changed, version=version, repository="shiyi-log/bot"))
-            with self.assertRaisesRegex(ReleaseError, "历史清单"):
-                self.source.latest()
+    def test_old_archive_root_is_rejected_even_with_matching_digest(self):
+        self.install_fixture(fuwu_documents(create_archive(root="bot")))
+        with self.assertRaisesRegex(ReleaseError, "路径"):
+            self.source.materialize(self.source.latest(), self.target)
+        self.assertEqual(list(self.workspace.iterdir()), [])
 
     def test_failure_leaves_no_artifact_or_partial_target(self):
         for filename, change in (
@@ -235,10 +236,10 @@ class ReleaseSourceTests(unittest.TestCase):
         self.assertEqual(self.opener.paths, ["stable/latest.json"])
 
     def test_archive_requires_matching_project_version_and_regular_runtime_entries(self):
-        symlink = tarfile.TarInfo(f"bot-{VERSION}/frontend-dist/link.js")
+        symlink = tarfile.TarInfo(f"bot-dingyue-{VERSION}/frontend-dist/link.js")
         symlink.type = tarfile.SYMTYPE
         symlink.linkname = "index.html"
-        duplicate = tarfile.TarInfo(f"bot-{VERSION}/config/settings.py")
+        duplicate = tarfile.TarInfo(f"bot-dingyue-{VERSION}/config/settings.py")
         wrong_root = tarfile.TarInfo("unrelated/config/settings.py")
         for body in (
             create_archive(project_version="0.8.0"),
@@ -269,10 +270,10 @@ class ReleaseSourceTests(unittest.TestCase):
 
     def test_url_rejects_invalid_configuration(self):
         for url in (
-            "file:///api/downloads/bot",
-            "https://name:secret@fixture/api/downloads/bot",
+            "file:///api/downloads/bot-dingyue",
+            "https://name:secret@fixture/api/downloads/bot-dingyue",
             "https://fixture/api/../downloads/bot",
-            "https://fixture/api/downloads/bot?token=secret",
+            "https://fixture/api/downloads/bot-dingyue?token=secret",
         ):
             with self.subTest(url=url), self.assertRaises(ReleaseError):
                 ReleaseSource(url)

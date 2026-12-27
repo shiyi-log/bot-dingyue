@@ -61,12 +61,15 @@ const catalog: LightsailCatalog = {
 };
 const submitted = vi.fn();
 const uncertain = vi.fn();
+const dispatch = vi.fn();
 let unmount: () => void;
 
-function mountModal() {
+function mountModal(excludedNames: string[] = []) {
   const scope = shallowRef<LightsailScope>({ account, region: 'us-east-1' });
   const app = createApp(() =>
     h(CreateInstanceModal, {
+      excludedNames,
+      onDispatch: dispatch,
       onSubmitted: submitted,
       onUncertain: uncertain,
       scope: scope.value,
@@ -83,9 +86,9 @@ afterEach(() => {
   document.body.replaceChildren();
 });
 
-async function configure() {
+async function configure(excludedNames: string[] = []) {
   request.mockResolvedValueOnce({ data: catalog });
-  mountModal();
+  mountModal(excludedNames);
   await vi.waitFor(() => expect(button('核对配置与费用')).toBeDefined());
   await input('实例名称', 'web-01');
   await choose('可用区', 'us-east-1b');
@@ -120,6 +123,20 @@ it(
 );
 
 it(
+  '当前区域同名实例或未完成操作不得进入创建确认',
+  { timeout: 15_000 },
+  async () => {
+    await configure(['web-01']);
+    expect(button('核对配置与费用')?.disabled).toBe(true);
+    expect(document.body.textContent).toContain('同名');
+    expect(dispatch).not.toHaveBeenCalled();
+    await input('实例名称', 'web-02');
+    expect(button('核对配置与费用')?.disabled).toBe(false);
+    expect(request).toHaveBeenCalledTimes(1);
+  },
+);
+
+it(
   '确认费用前不提交，连续确认只按当前账号、区域、价格提交一次',
   { timeout: 15_000 },
   async () => {
@@ -136,12 +153,18 @@ it(
       expect(dialog).toContain(part);
     }
     expect(request).toHaveBeenCalledTimes(1);
+    expect(dispatch).not.toHaveBeenCalled();
     const pending = pendingResponse();
     request.mockReturnValueOnce(pending.promise);
     button('确认创建')!.click();
     button('确认创建')!.click();
     await nextTick();
     expect(request).toHaveBeenCalledTimes(2);
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledWith({
+      name: 'web-01',
+      request_id: request.mock.calls[1]![0].data.request_id,
+    });
     expect(request.mock.calls[1]![0]).toMatchObject({
       url: '/lightsail/accounts/4/instances/',
       method: 'POST',
@@ -203,6 +226,11 @@ it(
     button('确认创建')?.click();
     expect(request).toHaveBeenCalledTimes(2);
     expect(submitted).not.toHaveBeenCalled();
+    expect(dispatch).toHaveBeenCalledTimes(1);
+    expect(dispatch).toHaveBeenCalledWith({
+      name: 'web-01',
+      request_id: request.mock.calls[1]![0].data.request_id,
+    });
   },
 );
 

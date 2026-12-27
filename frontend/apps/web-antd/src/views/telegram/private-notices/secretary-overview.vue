@@ -124,8 +124,8 @@ const failed = computed(() => overview.value === null);
     <Card class="mt-5" title="如何启用秘书模式通知">
       <ol class="list-decimal space-y-3 pl-5 leading-relaxed">
         <li>
-          管理员在 @BotFather 中为机器人开启 Secretary Mode，再到
-          <NetworkSettingsLink /> 开启 Telegram 机器人和秘书模式第三方通知，
+          请管理员在 @BotFather 中为机器人开启 Secretary Mode，核对 Telegram
+          机器人和秘书模式第三方通知的联网配置，再到 <NetworkSettingsLink />
           确认轮询及投递任务正在运行。上方开关仅反映第三方网络设置。
         </li>
         <li>

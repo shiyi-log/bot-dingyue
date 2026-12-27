@@ -122,7 +122,10 @@ export interface TelegramGroupMember extends TelegramDirectoryEntry {
   username: string;
 }
 
-type TelegramDirectoryQuery = PaginatedQuery & { bot: number };
+type TelegramDirectoryQuery = PaginatedQuery & {
+  bot: number;
+  group_type?: string;
+};
 
 export type TelegramMemberListQuery = TelegramDirectoryQuery & {
   group?: number;

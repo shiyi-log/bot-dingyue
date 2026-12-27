@@ -33,13 +33,6 @@ export interface NetworkControls {
   workers: WorkerRow[];
 }
 
-export interface NetworkChange {
-  confirm_pending?: number;
-  confirm_recharges?: number;
-  enabled: boolean;
-  version: number;
-}
-
 function isCount(value: number) {
   return Number.isSafeInteger(value) && value >= 0;
 }
@@ -105,7 +98,7 @@ function verifyReadiness(
 }
 
 function checked(data: NetworkControls) {
-  // 缺少影响范围或版本时不可把它当作 0 提交。
+  // 状态数据不完整时，不能据此判断任务已就绪。
   if (
     typeof data?.can_manage !== 'boolean' ||
     typeof data.broadcast_ready !== 'boolean' ||
@@ -146,12 +139,4 @@ export function getNetworkControlsApi(signal?: AbortSignal) {
     signal,
     timeout: 10_000,
   }).then(checked);
-}
-
-export function setNetworkControlApi(key: string, data: NetworkChange) {
-  return requestBotApi<NetworkControls>(
-    `/network-controls/${encodeURIComponent(key)}/`,
-    { data, method: 'PATCH', timeout: 15_000 },
-    ['enabled', 'version', 'confirm_pending', 'confirm_recharges'],
-  ).then(checked);
 }

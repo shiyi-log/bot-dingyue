@@ -4,6 +4,7 @@ import {
   Bell,
   Boxes,
   CalendarClock,
+  KeyRound,
   LayoutDashboard,
   LayoutGrid,
   Link2,
@@ -92,6 +93,17 @@ const routes: RouteRecordRaw[] = [
           authority: ['settings.manage'],
           icon: Bell,
           title: '私聊通知',
+        },
+      },
+      {
+        name: 'TelegramReading',
+        path: 'reading',
+        component: () => import('#/views/telegram/reading/index.vue'),
+        meta: {
+          moduleKey: 'reading',
+          authority: ['reading.read'],
+          icon: MessageCircle,
+          title: '限时阅读',
         },
       },
       {
@@ -270,6 +282,18 @@ const routes: RouteRecordRaw[] = [
           authority: ['commerce.products.manage'],
           icon: Boxes,
           title: '商品管理',
+        },
+      },
+      {
+        name: 'CommerceCdks',
+        path: 'cdks',
+        component: () => import('#/views/telegram/commerce/cdks.vue'),
+        meta: {
+          moduleKey: 'commerce',
+          authority: ['commerce.orders.read'],
+          fullPathKey: false,
+          icon: KeyRound,
+          title: '卡密管理',
         },
       },
       {

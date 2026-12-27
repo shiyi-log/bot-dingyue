@@ -22,7 +22,7 @@ class AssetContinuityTests(SimpleTestCase):
         self.write(self.current, "index.html", b"new site")
         self.write(self.previous, "index.html", b"old site")
         self.marker = self.previous.parent / ".installed.json"
-        self.identity = {"version": "2.6.7", "revision": "a" * 40, "manifest_sha256": "b" * 64}
+        self.identity = {"project": "bot-dingyue", "version": "2.6.7", "revision": "a" * 40, "manifest_sha256": "b" * 64}
         self.marker.write_text(json.dumps(self.identity))
         self.enterContext(override_settings(BASE_DIR=self.current.parent, ROOT_URLCONF="bot_deploy.operator"))
         self.django = Mock(side_effect=self.missing)
@@ -125,17 +125,16 @@ class AssetContinuityTests(SimpleTestCase):
         self.marker.symlink_to(self.root / "foreign-marker")
         self.assertEqual(self.request(self.build(), "/js/old-abcdefgh.js"), (404, b"django"))
 
-    def test_legacy_release_requires_pinned_manifest(self):
-        from bot_deploy.releases import LEGACY_MANIFEST_SHA256
-
-        path = self.root / "releases/2.6.6"
-        self.write(path / "frontend-dist", "js/legacy-abcdefgh.js", b"legacy")
-        marker = path / ".installed.json"
-        identity = {**self.identity, "version": "2.6.6"}
-        marker.write_text(json.dumps(identity))
-        self.assertEqual(self.request(self.build("2.6.6"), "/js/legacy-abcdefgh.js"), (404, b"django"))
-        marker.write_text(json.dumps({**identity, "manifest_sha256": LEGACY_MANIFEST_SHA256["2.6.6"]}))
-        self.assertEqual(self.request(self.build("2.6.6"), "/js/legacy-abcdefgh.js"), (200, b"legacy"))
+    def test_foreign_installation_is_never_a_source_of_previous_assets(self):
+        self.write(self.previous, "js/legacy-abcdefgh.js", b"legacy")
+        for project in ("bot", None):
+            identity = self.identity.copy()
+            if project is None:
+                del identity["project"]
+            else:
+                identity["project"] = project
+            self.marker.write_text(json.dumps(identity))
+            self.assertEqual(self.request(self.build(), "/js/legacy-abcdefgh.js"), (404, b"django"))
 
     def test_unavailable_previous_assets_do_not_prevent_serving_current_site(self):
         with patch.object(Path, "iterdir", side_effect=PermissionError("synthetic private path")), \

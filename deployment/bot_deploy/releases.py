@@ -7,6 +7,7 @@ import hashlib
 import json
 import re
 import shutil
+import stat
 import tarfile
 import tempfile
 import tomllib
@@ -20,19 +21,9 @@ from typing import BinaryIO
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, build_opener
 
-DEFAULT_RELEASE_URL = "https://fuwu.ylwg.me/api/downloads/bot"
-RELEASE_REPOSITORY = "shiyi-work/bot"
-LAST_PERSONAL_VERSION = "2.6.6"
-# 仅兼容切换前已存入 Fuwu 的历史清单。摘要覆盖原仓库、提交、版本及制品信息。
-LEGACY_MANIFEST_SHA256 = {
-    "2.6.0": "97b94b7f75bfc3a8694abb9247cc8f166c567a9b1a73965e6d2c104b1ed66f94",
-    "2.6.1": "6a204044382603e8598c43711a69ff1ce7eb1b00d1d74c9446f0e2e39477825d",
-    "2.6.2": "a75a55328889901aff85e8ea4c54bf199f2eb813378a720832f96eef50bd57bb",
-    "2.6.3": "91166a810f712c7f1a53daace2d3ef27bc93cf795873535fe596b6fd71959a07",
-    "2.6.4": "f0eda4c79be3d38ec47df6200e0ecf287600b7d0d484827e5c7a3bcd4cfc956c",
-    "2.6.5": "dd6ba20dfb3912ef89c95f0a803e31cca7066640e745dbee77e39bdb485fc8a7",
-    "2.6.6": "5613002566bea59fb571092f144768f2373b0fb4bc19dd5b92c8724a06491815",
-}
+PROJECT = "bot-dingyue"
+DEFAULT_RELEASE_URL = f"https://fuwu.ylwg.me/api/downloads/{PROJECT}"
+RELEASE_REPOSITORY = f"shiyi-work/{PROJECT}"
 VERSION = re.compile(r"[0-9]\.[0-9]\.[0-9]")
 REVISION = re.compile(r"[0-9a-f]{40}")
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -117,13 +108,24 @@ def _validate_url(base_url: str) -> str:
     return base_url.rstrip("/")
 
 
-def _release_repository(version: str, digest: str) -> str:
-    # 版本号已限定为三个单数字分量，历史版本不能换用新的组织清单。
-    if version > LAST_PERSONAL_VERSION:
-        return RELEASE_REPOSITORY
-    if LEGACY_MANIFEST_SHA256.get(version) != digest:
-        raise ReleaseError("历史清单与发行迁移记录不一致。")
-    return "shiyi-log/bot"
+def installed_release(folder: Path) -> Release:
+    """安装标记必须来自本项目，拒绝旧项目留在同一卷中的运行目录和静态文件。"""
+    marker = folder / ".installed.json"
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            raise ReleaseError("本地发行记录无效。")
+        identity = json.loads(marker.read_bytes())
+        if not isinstance(identity, dict) or identity.pop("project", None) != PROJECT:
+            raise ReleaseError("本地发行记录不属于当前项目。")
+        release = Release(**identity)
+        if (
+            release.version != folder.name or not VERSION.fullmatch(release.version)
+            or not REVISION.fullmatch(release.revision) or not SHA256.fullmatch(release.manifest_sha256)
+        ):
+            raise ReleaseError("本地发行记录与版本目录不一致。")
+    except (OSError, TypeError, ValueError, RecursionError):
+        raise ReleaseError("无法读取本地发行记录。") from None
+    return release
 
 
 def _catalog_release(entry: object) -> Release:
@@ -140,11 +142,10 @@ def _catalog_release(entry: object) -> Release:
         or not isinstance(digest, str)
         or not SHA256.fullmatch(digest)
         or entry.get("tag") != f"v{version}"
-        or entry.get("releaseId") != f"bot-v{version}"
-        or entry.get("manifestKey") != f"releases/bot/v{version}/manifest.json"
+        or entry.get("releaseId") != f"{PROJECT}-v{version}"
+        or entry.get("manifestKey") != f"releases/{PROJECT}/v{version}/manifest.json"
     ):
         raise ReleaseError("发行目录版本记录无效。")
-    _release_repository(version, digest)
     return Release(version, revision, digest)
 
 
@@ -152,7 +153,7 @@ def _stable_schema(document: dict) -> bool:
     return (
         type(document.get("schemaVersion")) is int
         and document["schemaVersion"] == 1
-        and document.get("project") == "bot"
+        and document.get("project") == PROJECT
         and document.get("channel") == "stable"
     )
 
@@ -220,14 +221,13 @@ class ReleaseSource:
         if hashlib.sha256(body).hexdigest() != release.manifest_sha256:
             raise ReleaseError("发行清单的 SHA256 与发行目录不一致。")
         manifest = self._json(body)
-        repository = _release_repository(version, release.manifest_sha256)
         if (
             not _stable_schema(manifest)
             or manifest.get("version") != version
             or manifest.get("tag") != f"v{version}"
             or manifest.get("revision") != release.revision
-            or manifest.get("releaseId") != f"bot-v{version}"
-            or manifest.get("repository") != repository
+            or manifest.get("releaseId") != f"{PROJECT}-v{version}"
+            or manifest.get("repository") != RELEASE_REPOSITORY
             or manifest.get("draft") is not False
             or manifest.get("prerelease") is not False
             or manifest.get("verificationSource") != VERIFICATION_SOURCE
@@ -235,7 +235,7 @@ class ReleaseSource:
             raise ReleaseError("发行清单身份与发行目录不一致。")
         assets = manifest.get("assets")
         asset = assets.get("python") if isinstance(assets, dict) else None
-        prefix = f"releases/bot/v{version}"
+        prefix = f"releases/{PROJECT}/v{version}"
         if not isinstance(asset, dict) or asset.get("key") != f"{prefix}/{name}" or asset.get("name") != name:
             raise ReleaseError("发行清单缺少 Bot Python 制品。")
         size = asset.get("size")
@@ -283,7 +283,7 @@ class ReleaseSource:
             raise ReleaseError("目标发行版本记录无效。")
         if target.exists() or target.is_symlink():
             raise ReleaseError("发行解包目标已经存在。")
-        name = f"bot-python-{release.version}.tar.gz"
+        name = f"{PROJECT}-python-{release.version}.tar.gz"
         size, digest = self._archive_identity(release, name)
         try:
             with tempfile.TemporaryDirectory(prefix=".bot-release-", dir=target.parent) as directory:
@@ -321,7 +321,7 @@ class _BoundedTarReader:
 def _member_path(member: tarfile.TarInfo, version: str) -> tuple[str, ...]:
     root, *parts = member.name.split("/")
     if (
-        root != f"bot-{version}"
+        root != f"{PROJECT}-{version}"
         or len(member.name) > 1024
         or len(parts) > 20
         or any(not PATH_PART.fullmatch(part) or part.endswith(".") for part in parts)
