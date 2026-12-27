@@ -70,7 +70,8 @@ jobs:
   mysql:
     name: Django MySQL 8.4 checks
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # 全套回归包含多次旧库结构的迁移与还原，托管运行器曾在 25 分钟时被中断。
+    timeout-minutes: 45
     env:
       DATABASE_URL: mysql://bot:ci-bot-password@127.0.0.1:3306/bot
     services:
