@@ -1,4 +1,8 @@
-import type { LightsailAccount, LightsailInstance } from '#/api/lightsail';
+import type {
+  LightsailAccount,
+  LightsailInstance,
+  LightsailOperationRecord,
+} from '#/api/lightsail';
 
 import { createApp, nextTick, shallowRef } from 'vue';
 import { createMemoryHistory, createRouter } from 'vue-router';
@@ -61,6 +65,19 @@ const directory = (accounts = [account, other], network_enabled = true) => ({
 const list = (...instances: LightsailInstance[]) => ({ data: { instances } });
 const body = () => document.body.textContent;
 const writes = () => request.mock.calls.filter(([config]) => config.method);
+const operationReads = () =>
+  request.mock.calls.filter(([config]) => config.url.includes('/operations/'));
+const operation = (
+  changes: Partial<LightsailOperationRecord> = {},
+): LightsailOperationRecord => ({
+  action: 'start',
+  name: instance.name,
+  operation_id: 'op-01',
+  request_id: '00000000-0000-4000-8000-000000000001',
+  status: 'Started',
+  submitted_at: new Date().toISOString(),
+  ...changes,
+});
 const accessKey = 'SYNTHETICKEY'.repeat(2);
 const secretKey = 'fake'.repeat(10);
 let unmount: () => void;
@@ -88,7 +105,27 @@ afterEach(() => {
   settingsAccess.value = false;
   live.mockReset();
   request.mockReset();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
   document.body.replaceChildren();
+});
+
+it('未绑定账号时展示接入和权限引导，不发起云端请求', async () => {
+  request.mockResolvedValueOnce(directory([]));
+  mount();
+  await vi.waitFor(() => expect(body()).toContain('还没有 AWS 账号'));
+  for (const label of [
+    '创建服务器',
+    '启动与停止',
+    '删除服务器',
+    'lightsail:GetOperation',
+  ]) {
+    expect(body()).toContain(label);
+  }
+  expect(button('添加账号')).toBeDefined();
+  expect(button('新建实例')).toBeUndefined();
+  expect(request).toHaveBeenCalledTimes(1);
+  expect(writes()).toHaveLength(0);
 });
 
 it(
@@ -118,8 +155,8 @@ it(
   async () => {
     request.mockResolvedValue(directory([], false));
     mount();
-    await vi.waitFor(() => expect(body()).toContain('AWS 网络调用已关闭'));
-    expect(body()).toContain('运行设置 → 网络调用');
+    await vi.waitFor(() => expect(body()).toContain('AWS 光帆联网已关闭'));
+    expect(body()).toContain('请联系管理员核对 AWS 光帆联网配置');
     expect(body()).not.toContain('ENABLE_AWS_LIGHTSAIL_NETWORK');
     expect(
       document.querySelector('a[href="/admin/settings?tab=network"]'),
@@ -162,10 +199,11 @@ it('网络许可变化时刷新当前实例入口，关闭后立即撤下实例�
     document.dispatchEvent(new Event('visibilitychange'));
     visibility.mockReturnValue('visible');
     document.dispatchEvent(new Event('visibilitychange'));
-    await vi.waitFor(() => expect(body()).toContain('AWS 网络调用已关闭'));
+    await vi.waitFor(() => expect(body()).toContain('AWS 光帆联网已关闭'));
+    expect(body()).toContain('请联系管理员核对 AWS 光帆联网配置');
     expect(
       document.querySelector('a[href="/admin/settings?tab=network"]'),
-    ).not.toBeNull();
+    ).toBeNull();
     expect(button('重启')).toBeUndefined();
     expect(request).toHaveBeenCalledTimes(2);
     expect(writes()).toHaveLength(0);
@@ -348,7 +386,264 @@ it(
     write.reject(new Error('模拟中断'));
     await vi.waitFor(() => expect(body()).toContain('该区域暂无实例'));
     expect(body()).toContain('结果未知');
+    const requestId = writes()[0]![0].data.request_id;
+    request.mockResolvedValueOnce({
+      data: operation({
+        action: 'delete',
+        operation_id: '',
+        request_id: requestId,
+        status: 'Unknown',
+      }),
+    });
+    await click('查询结果');
+    expect(operationReads()[0]![0].url).toBe(
+      `${path}2/operations/${requestId}/`,
+    );
+    expect(body()).toContain('结果未知');
     expect(writes()).toHaveLength(1);
+  },
+);
+
+it.each([
+  { action: 'start', label: '启动', state: 'stopped', result: 'running' },
+  { action: 'stop', label: '停止', state: 'running', result: 'stopped' },
+  { action: 'delete', label: '删除', state: 'stopped', result: '' },
+] as const)(
+  '$label 使用原请求编号查证，终态自动刷新实例且不重发写请求',
+  { timeout: 15_000 },
+  async ({ action, label, state, result }) => {
+    const current = { ...instance, state };
+    const check = pendingResponse();
+    request
+      .mockResolvedValueOnce(directory())
+      .mockResolvedValueOnce(list(current))
+      .mockResolvedValueOnce({
+        data: { operation_id: 'op-01', status: 'Started' },
+      })
+      .mockResolvedValueOnce(list(current))
+      .mockReturnValueOnce(check.promise)
+      .mockResolvedValueOnce(
+        result ? list({ ...instance, state: result }) : list(),
+      );
+    mount();
+    await click(label);
+    if (action === 'delete') await input('确认实例名称', current.name);
+    await click(`确认${label}`);
+    await vi.waitFor(() => expect(body()).toContain('最近操作'));
+    expect(writes()).toHaveLength(1);
+    const write = writes()[0]![0];
+    expect(write).toMatchObject({
+      method: 'POST',
+      url: `${path}2/actions/`,
+      data: {
+        action,
+        confirm: true,
+        identity: current.identity,
+        name: current.name,
+        region: account.region,
+        version: account.version,
+      },
+    });
+    if (action === 'delete') expect(write.data.confirm_name).toBe(current.name);
+    expect(body()).toContain('处理中');
+    expect(button(label)?.disabled).not.toBe(false);
+    await click('查询结果');
+    expect(operationReads()).toHaveLength(1);
+    expect(operationReads()[0]![0]).toMatchObject({
+      url: `${path}2/operations/${write.data.request_id}/`,
+      params: { region: account.region, version: account.version },
+    });
+    check.resolve({
+      data: operation({
+        action,
+        request_id: write.data.request_id,
+        status: 'Completed',
+      }),
+    });
+    await vi.waitFor(() => expect(body()).toContain('已完成'));
+    const expectedState = {
+      '': '该区域暂无实例',
+      running: '运行中',
+      stopped: '已停止',
+    };
+    await vi.waitFor(() => expect(body()).toContain(expectedState[result]));
+    expect(button('查询结果')).toBeUndefined();
+    expect(writes()).toHaveLength(1);
+  },
+);
+
+it('创建受理后按原编号查询并显示新实例', { timeout: 15_000 }, async () => {
+  const catalog = {
+    blueprints: [
+      { id: 'linux', name: 'Linux', platform: 'LINUX_UNIX', min_power: 1 },
+    ],
+    bundles: [
+      {
+        id: 'small',
+        price: 7,
+        cpu: 2,
+        ram_gb: 1,
+        disk_gb: 40,
+        transfer_gb: 2048,
+        platforms: ['LINUX_UNIX'],
+        power: 1,
+      },
+    ],
+    zones: [instance.zone],
+  };
+  request
+    .mockResolvedValueOnce(directory())
+    .mockResolvedValueOnce(list())
+    .mockResolvedValueOnce({ data: catalog })
+    .mockResolvedValueOnce({
+      data: { operation_id: 'op-01', status: 'Started' },
+    })
+    .mockResolvedValueOnce(list());
+  mount();
+  await click('新建实例');
+  await vi.waitFor(() => expect(button('核对配置与费用')).toBeDefined());
+  await input('实例名称', instance.name);
+  await choose('镜像', 'Linux · linux');
+  await choose('双栈套餐', '7 美元/月 · 2 vCPU · 1 GB 内存 · 40 GB 磁盘');
+  await click('核对配置与费用');
+  document.querySelector<HTMLInputElement>('input[type=checkbox]')!.click();
+  await click('确认创建');
+  await vi.waitFor(() => expect(body()).toContain('最近操作'));
+  const write = writes()[0]![0];
+  expect(write.url).toBe(`${path}2/instances/`);
+  request
+    .mockResolvedValueOnce({
+      data: operation({
+        action: 'create',
+        request_id: write.data.request_id,
+        status: 'Succeeded',
+      }),
+    })
+    .mockResolvedValueOnce(list(instance));
+  await click('查询结果');
+  expect(operationReads()[0]![0].url).toBe(
+    `${path}2/operations/${write.data.request_id}/`,
+  );
+  await vi.waitFor(() => expect(body()).toContain(instance.public_ip));
+  expect(body()).toContain('已完成');
+  expect(writes()).toHaveLength(1);
+});
+
+it(
+  '刷新页面后从最近操作恢复只读查询，进行中不重叠，失败终态停止轮询',
+  { timeout: 15_000 },
+  async () => {
+    vi.useFakeTimers();
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
+    const recent = operation();
+    const check = pendingResponse();
+    request
+      .mockResolvedValueOnce(directory())
+      .mockResolvedValueOnce({
+        data: { instances: [], operations: [recent] },
+      })
+      .mockReturnValueOnce(check.promise)
+      .mockResolvedValueOnce(list());
+    mount();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(body()).toContain('处理中');
+    await vi.advanceTimersByTimeAsync(4999);
+    expect(operationReads()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(operationReads()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(operationReads()).toHaveLength(1);
+    check.resolve({ data: { ...recent, status: 'Failed' } });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(body()).toContain('失败');
+    expect(button('查询结果')).toBeUndefined();
+    expect(operationReads()).toHaveLength(1);
+    expect(writes()).toHaveLength(0);
+  },
+);
+
+it(
+  '隐藏页面暂停自动查询，恢复后仅查询十二次，允许再手动查证',
+  { timeout: 15_000 },
+  async () => {
+    vi.useFakeTimers();
+    const visibility = vi
+      .spyOn(document, 'visibilityState', 'get')
+      .mockReturnValue('visible');
+    const recent = operation();
+    request
+      .mockResolvedValueOnce(directory())
+      .mockResolvedValueOnce({
+        data: { instances: [], operations: [recent] },
+      })
+      .mockResolvedValue({ data: recent });
+    mount();
+    await vi.advanceTimersByTimeAsync(0);
+    visibility.mockReturnValue('hidden');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(operationReads()).toHaveLength(0);
+    visibility.mockReturnValue('visible');
+    document.dispatchEvent(new Event('visibilitychange'));
+    await vi.advanceTimersByTimeAsync(75_000);
+    expect(operationReads()).toHaveLength(12);
+    await click('查询结果');
+    expect(operationReads()).toHaveLength(13);
+    expect(writes()).toHaveLength(0);
+  },
+);
+
+it(
+  '其他同名请求的成功回执不能将当前操作标记为完成',
+  { timeout: 15_000 },
+  async () => {
+    const recent = operation();
+    request
+      .mockResolvedValueOnce(directory())
+      .mockResolvedValueOnce({
+        data: { instances: [], operations: [recent] },
+      })
+      .mockResolvedValueOnce({
+        data: {
+          ...recent,
+          operation_id: 'other-operation',
+          status: 'Succeeded',
+        },
+      });
+    mount();
+    await click('查询结果');
+    await vi.waitFor(() => expect(body()).toContain('AWS 控制台'));
+    expect(body()).not.toContain('已完成');
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(writes()).toHaveLength(0);
+  },
+);
+
+it(
+  '查询过程中切换账号会取消旧请求，忽略迟到的完成状态',
+  { timeout: 15_000 },
+  async () => {
+    const recent = operation();
+    const check = pendingResponse();
+    request
+      .mockResolvedValueOnce(directory())
+      .mockResolvedValueOnce({
+        data: { instances: [], operations: [recent] },
+      })
+      .mockReturnValueOnce(check.promise)
+      .mockResolvedValueOnce(list({ ...instance, name: 'web-02' }));
+    mount();
+    await click('查询结果');
+    await choose('AWS 账号', '乙 · ••••1234');
+    await vi.waitFor(() => expect(body()).toContain('web-02'));
+    expect(operationReads()[0]![0].signal.aborted).toBe(true);
+    check.resolve({ data: { ...recent, status: 'Completed' } });
+    await nextTick();
+    await nextTick();
+    expect(body()).not.toContain('已完成');
+    expect(body()).not.toContain(instance.name);
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(writes()).toHaveLength(0);
   },
 );
 

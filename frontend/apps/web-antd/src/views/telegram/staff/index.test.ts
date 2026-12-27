@@ -138,6 +138,7 @@ it('本地开发身份只能查看超管和已授权员工，仍可编辑普通�
   expect(resolver?.querySelector('button')).toBeNull();
   expect(host.textContent).not.toContain(command);
   const login = host.querySelector<HTMLAnchorElement>('a[href]');
+  expect(login?.textContent).toContain('前往后台任务');
   expect(login?.pathname).toBe(LOGIN_PATH);
   expect(new URLSearchParams(login?.search).get('redirect')).toBe(
     '/admin/settings?tab=network',

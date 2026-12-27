@@ -1,18 +1,19 @@
 import hashlib
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from scripts.publish_fuwu_release import GitHub, ReleaseError, asset_identity, publish_release
+from scripts.publish_fuwu_release import GitHub, ReleaseError, asset_identity, main, publish_release
 
 
-VERSION = "2.6.7"
+VERSION = "0.0.1"
 TAG = f"v{VERSION}"
 REVISION = "a" * 40
-PACKAGE = f"bot-python-{VERSION}.tar.gz"
+PACKAGE = f"bot-dingyue-python-{VERSION}.tar.gz"
 NAMES = ["manifest.json", "SHA256SUMS", PACKAGE]
 
 
@@ -77,12 +78,12 @@ class PublishReleaseTests(unittest.TestCase):
         (self.directory / "SHA256SUMS").write_bytes(sums)
         self.manifest = {
             "schemaVersion": 1,
-            "project": "bot",
-            "repository": "shiyi-work/bot",
+            "project": "bot-dingyue",
+            "repository": "shiyi-work/bot-dingyue",
             "version": VERSION,
             "tag": TAG,
             "revision": REVISION,
-            "releaseId": f"bot-{TAG}",
+            "releaseId": f"bot-dingyue-{TAG}",
             "channel": "stable",
             "draft": False,
             "prerelease": False,
@@ -98,7 +99,6 @@ class PublishReleaseTests(unittest.TestCase):
         return publish_release(self.github, self.directory, VERSION, REVISION)
 
     def test_uploads_and_verifies_all_assets_before_publishing(self):
-        self.github.stable.append(record("v2.6.6", draft=False))
         self.assertIn("已正式发布", self.publish())
         self.assertEqual(self.github.writes, [
             ("tag", TAG, REVISION),
@@ -111,7 +111,7 @@ class PublishReleaseTests(unittest.TestCase):
     def test_existing_formal_release_with_same_assets_is_a_read_only_replay(self):
         self.publish()
         self.github.writes.clear()
-        self.github.stable.append(record("v2.6.8", draft=False))
+        self.github.stable.append(record("v0.0.2", draft=False))
         self.assertIn("已包含相同制品", self.publish())
         self.assertEqual(self.github.writes, [])
 
@@ -155,25 +155,36 @@ class PublishReleaseTests(unittest.TestCase):
         self.assertEqual(self.github.writes, [])
 
     def test_an_older_version_cannot_become_latest(self):
-        self.github.stable.append(record("v2.10.0", draft=False))
-        with self.assertRaisesRegex(ReleaseError, "必须高于已正式发布的 v2.10.0"):
+        self.github.stable.append(record("v0.0.10", draft=False))
+        with self.assertRaisesRegex(ReleaseError, "必须高于已正式发布的 v0.0.10"):
             self.publish()
         self.assertEqual(self.github.writes, [])
 
-    def test_personal_versions_are_reserved_even_when_the_organization_has_no_releases(self):
+    def test_legacy_and_personal_manifest_identities_are_rejected_before_remote_calls(self):
         with patch.object(self.github, "releases", side_effect=AssertionError("remote call")):
-            for version in ("0.7.1", "2.5.9", "2.6.6"):
-                with self.subTest(version=version), self.assertRaisesRegex(ReleaseError, "必须高于 v2.6.6"):
-                    publish_release(self.github, self.directory, version, REVISION)
+            for key, value in (
+                ("repository", "shiyi-work/bot"),
+                ("repository", "shiyi-log/bot-dingyue"),
+                ("project", "bot"),
+                ("releaseId", f"bot-{TAG}"),
+            ):
+                with self.subTest(key=key, value=value), patch.dict(self.manifest, {key: value}):
+                    self.write_manifest()
+                    with self.assertRaisesRegex(ReleaseError, "版本或提交不匹配"):
+                        self.publish()
         self.assertEqual(self.github.writes, [])
 
-    def test_personal_repository_manifest_is_rejected_before_remote_calls(self):
-        self.manifest["repository"] = "shiyi-log/bot"
-        self.write_manifest()
-        with patch.object(self.github, "releases", side_effect=AssertionError("remote call")):
-            with self.assertRaisesRegex(ReleaseError, "版本或提交不匹配"):
-                self.publish()
-        self.assertEqual(self.github.writes, [])
+    def test_legacy_workflow_cannot_invoke_publisher(self):
+        args = ["release", "--version", VERSION, "--revision", REVISION, "--artifacts", str(self.directory)]
+        with (
+            patch.dict(os.environ, GITHUB_REPOSITORY="shiyi-work/bot"),
+            patch("sys.argv", args),
+            patch("sys.stderr"),
+            patch.object(GitHub, "request", side_effect=AssertionError("remote call")),
+            self.assertRaises(SystemExit) as exit_code,
+        ):
+            main()
+        self.assertEqual(exit_code.exception.code, 1)
 
     def test_local_package_or_revision_mismatch_fails_before_remote_calls(self):
         self.manifest["revision"] = "0" * 40
@@ -197,7 +208,7 @@ class GitHubAdapterTests(unittest.TestCase):
             {"object": {"type": "commit", "sha": REVISION}},
         ]) as request:
             self.assertEqual(GitHub().tag_revision(TAG), REVISION)
-        self.assertEqual(request.call_args.args[1], f"repos/shiyi-work/bot/git/tags/{tag_object}")
+        self.assertEqual(request.call_args.args[1], f"repos/shiyi-work/bot-dingyue/git/tags/{tag_object}")
 
     def test_tag_draft_and_publication_target_the_organization_repository(self):
         github = GitHub()
@@ -206,16 +217,16 @@ class GitHubAdapterTests(unittest.TestCase):
             github.create_draft(TAG, REVISION)
             github.publish(123)
         self.assertEqual([call.args[1] for call in request.call_args_list], [
-            "repos/shiyi-work/bot/git/refs",
-            "repos/shiyi-work/bot/releases",
-            "repos/shiyi-work/bot/releases/123",
+            "repos/shiyi-work/bot-dingyue/git/refs",
+            "repos/shiyi-work/bot-dingyue/releases",
+            "repos/shiyi-work/bot-dingyue/releases/123",
         ])
 
     def test_upload_uses_github_binary_endpoint(self):
         with patch("scripts.publish_fuwu_release.subprocess.run", return_value=subprocess.CompletedProcess([], 0, "{}", "")) as run:
             GitHub().upload(123, Path(PACKAGE))
         command = run.call_args.args[0]
-        self.assertIn(f"https://uploads.github.com/repos/shiyi-work/bot/releases/123/assets?name={PACKAGE}", command)
+        self.assertIn(f"https://uploads.github.com/repos/shiyi-work/bot-dingyue/releases/123/assets?name={PACKAGE}", command)
         self.assertIn("Content-Type: application/octet-stream", command)
         self.assertEqual(command[-1], str(Path(PACKAGE).absolute()))
 

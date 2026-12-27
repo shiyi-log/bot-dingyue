@@ -100,7 +100,7 @@ class Command(BaseCommand):
         if not enabled:
             write_runtime_event(
                 self.stdout, LOG_COMPONENT, "INFO", "tron.scan_disabled",
-                "TRON 扫块器未启动，TRON 网络访问未开启。请在运行设置中开启只读网络。",
+                "TRON 扫块器未启动，TRON 网络访问未开启。请核对 TRON 网络许可和运行设置中的后台任务。",
             )
             return
 
@@ -167,7 +167,7 @@ class Command(BaseCommand):
                     current = generation(SCANNER) if not once else None
                     if not network_enabled_strict("tron"):
                         if once or (not announced and not network_race_waiting):
-                            raise CommandError("TRON network is disabled. 请在运行设置中开启 TRON 只读网络。")
+                            raise CommandError("TRON network is disabled. 请核对 TRON 网络许可和运行设置中的后台任务。")
                         if provider is not None:
                             recharges.close()
                         provider = store = None

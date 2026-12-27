@@ -528,8 +528,9 @@ it('保存轮询模块后单独核对网络许可，不能把模块条件满足�
   expect(host.textContent).not.toContain('运行中');
   expect(document.querySelector('.ant-message-success')).toBeNull();
   expect(
-    host.querySelector('.module-runtime a[href="/admin/settings?tab=network"]'),
-  ).not.toBeNull();
+    host.querySelector('.module-runtime a[href="/admin/settings?tab=network"]')
+      ?.textContent,
+  ).toContain('运行设置 → 后台任务');
   expect(request).toHaveBeenLastCalledWith(
     expect.objectContaining({ url: '/network-controls/' }),
   );

@@ -35,7 +35,7 @@ class ReleaseMatrix:
     incompatible: tuple[str, ...] = ()
 
 
-# 历史清单只由对应标签的打包器和托管镜像演练，当前更新器必须保留历史摘要校验。
+# 历史矩阵仅用于既有迁移路径的离线单元测试。
 HISTORY_23 = ReleaseMatrix(
     "1.3.0", "2.3.0", "2.3.1", "2.3.2", "2.3.3",
     ("2.2.0", "2.1.0", "2.0.0", "1.9.0", "1.8.0", "1.7.0", "1.6.0", "1.5.1",
@@ -44,13 +44,23 @@ HISTORY_23 = ReleaseMatrix(
 HISTORY_25 = ReleaseMatrix(
     "1.3.0", "2.5.0", "2.5.1", "2.5.2", "2.5.3", ("2.4.0", "2.3.0", *HISTORY_23.incompatible),
 )
-CURRENT = ReleaseMatrix("2.7.7", "2.7.8", "2.7.9", "2.8.0", "2.8.1")
-FIXTURE_SOURCE = "http://fixture:2000/api/downloads/bot"
+CURRENT = ReleaseMatrix("0.0.0", "0.0.1", "0.0.2", "0.0.3", "0.0.4")
+FIXTURE_SOURCE = "http://fixture:2000/api/downloads/bot-dingyue"
 RECORD = "Docker version smoke fixture"
 RECEIPT_AMOUNT_SUN = 1_200_000
 
 
 def tagged_release(temporary: Path, fixture: Path, frontend_dist: Path, version: str) -> dict:
+    if version == "0.0.0":
+        # 首次独立发行没有旧标签。仅在临时仓库把完整历史的唯一初始提交标为测试基线。
+        if subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=ROOT, text=True).strip() != "false":
+            raise RuntimeError("生成冒烟基线需要完整的 Git 历史。")
+        roots = subprocess.check_output(
+            ["git", "rev-list", "--max-parents=0", "HEAD"], cwd=ROOT, text=True,
+        ).splitlines()
+        if len(roots) != 1:
+            raise RuntimeError("无法确定唯一的冒烟基线提交。")
+        return candidate_release(temporary, fixture, frontend_dist, version, revision=roots[0])
     revision = subprocess.check_output(
         ["git", "rev-parse", "--verify", f"refs/tags/v{version}^{{commit}}"],
         cwd=ROOT,
@@ -145,7 +155,7 @@ def fixture_release(
         frontend_dist=frontend_dist,
     )
     manifest["assets"]["python"] = asset = manifest["assets"]["python"][0]
-    prefix = f"releases/bot/v{version}"
+    prefix = f"releases/bot-dingyue/v{version}"
     asset["key"] = f"{prefix}/{asset.pop('path')}"
     manifest["checksums"]["key"] = f"{prefix}/SHA256SUMS"
     manifest["verifiedAt"] = manifest["publishedAt"]
@@ -173,7 +183,7 @@ def smoke_candidate(
     # 候选必须使用发行流程的原始归档，不能用临时改写版本的样本替代。
     env["BOT_SMOKE_CANDIDATE_INDEX_SHA256"] = hashlib.sha256((frontend_dist / "index.html").read_bytes()).hexdigest()
     release = fixture_release(temporary, fixture, frontend_dist, expected, ROOT, revision, mark_index=False)
-    archive = fixture / expected / f"bot-python-{expected}.tar.gz"
+    archive = fixture / expected / f"bot-dingyue-python-{expected}.tar.gz"
     with archive.open("rb") as bundle:
         print(f"候选制品 SHA256 {hashlib.file_digest(bundle, 'sha256').hexdigest()}", flush=True)
     return release
@@ -210,7 +220,7 @@ def write_broken_migration(directory: Path) -> None:
 def publish_index(fixture: Path, releases: list[dict]) -> None:
     stable = fixture / "stable"
     stable.mkdir(exist_ok=True)
-    common = {"channel": "stable", "project": "bot", "schemaVersion": 1}
+    common = {"channel": "stable", "project": "bot-dingyue", "schemaVersion": 1}
     (fixture / "versions.json").write_text(json.dumps({**common, "versions": releases}))
     latest = {
         **common,
@@ -288,7 +298,7 @@ def smoke(
     with tempfile.TemporaryDirectory(prefix="bot-release-smoke-") as temporary_dir:
         temporary = Path(temporary_dir)
         served = temporary / "www"
-        fixture = served / "api/downloads/bot"
+        fixture = served / "api/downloads/bot-dingyue"
         fixture.mkdir(parents=True)
         candidate = smoke_candidate(temporary, fixture, frontend_dist, env, matrix.candidate)
         baseline = tagged_release(temporary, fixture, frontend_dist, matrix.baseline)
@@ -299,7 +309,7 @@ def smoke(
         broken = synthetic(matrix.broken, broken_migration=True)
         for release in (baseline, *incompatible, candidate, compatible, corrupt, broken):
             print(f"本地制品 {release['version']} revision={release['revision']}", flush=True)
-        corrupted_bundle = fixture / matrix.corrupt / f"bot-python-{matrix.corrupt}.tar.gz"
+        corrupted_bundle = fixture / matrix.corrupt / f"bot-dingyue-python-{matrix.corrupt}.tar.gz"
         corrupted_bundle.write_bytes(b"invalid fixture")
         releases = [candidate, baseline, *incompatible]
         publish_index(fixture, releases)
@@ -323,7 +333,7 @@ def smoke(
                                 "test": [
                                     "CMD", "python", "-c",
                                     "from urllib.request import urlopen; "
-                                    "urlopen('http://127.0.0.1:2000/api/downloads/bot/versions.json', timeout=2).close()",
+                                    "urlopen('http://127.0.0.1:2000/api/downloads/bot-dingyue/versions.json', timeout=2).close()",
                                 ],
                                 "interval": "1s",
                                 "timeout": "3s",

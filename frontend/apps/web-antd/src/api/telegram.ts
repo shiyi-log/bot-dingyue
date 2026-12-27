@@ -5,6 +5,7 @@ export type { DrfPaginatedResponse, PaginatedQuery } from './pagination';
 export * from './telegram-accounts';
 export * from './telegram-bots';
 export * from './telegram-directory';
+export * from './telegram-reading';
 export * from './tron';
 
 export type TelegramListQuery = PaginatedQuery & {

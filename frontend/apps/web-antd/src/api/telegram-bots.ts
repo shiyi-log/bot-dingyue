@@ -68,18 +68,22 @@ export type TelegramBotButtonModule =
   | ''
   | 'balance'
   | 'channel_id'
+  | 'checkin'
   | 'clone'
   | 'group_id'
   | 'menu'
   | 'notifications'
   | 'orders'
+  | 'points'
   | 'preset'
   | 'price_888_floor'
   | 'price_888_mine'
   | 'price_888_rate'
   | 'profile'
   | 'recharge'
+  | 'redeem'
   | 'shop'
+  | 'subscribe'
   | 'tron_addresses'
   | 'tron_bark'
   | 'tron_gram'
@@ -254,6 +258,14 @@ export function createTelegramBotButtonApi(payload: TelegramBotButtonPayload) {
   return requestBotApi<TelegramBotButton>(
     '/bot-buttons/',
     { data: payload, method: 'POST' },
+    buttonValidationFields,
+  );
+}
+
+export function addReadingKeyboardApi(bot: number) {
+  return requestBotApi<{ created: number; existing: number }>(
+    '/bot-buttons/reading-keyboard/',
+    { data: { bot }, method: 'POST' },
     buttonValidationFields,
   );
 }

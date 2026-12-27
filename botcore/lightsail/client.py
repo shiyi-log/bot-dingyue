@@ -20,6 +20,14 @@ class LightsailError(Exception):
         self.status = status
 
 
+class LightsailOperationFailed(LightsailError):
+    """AWS 明确返回了与请求匹配的失败回执，只保留可供核对的操作编号。"""
+
+    def __init__(self, operation_id: str):
+        super().__init__("AWS 报告操作失败，请在 AWS 控制台核对原因。", 409)
+        self.operation_id = operation_id
+
+
 @contextmanager
 def _aws_errors():
     # SDK 异常和 AWS 操作详情可能包含访问密钥 ID、签名、账号和资源标识。
@@ -86,15 +94,47 @@ def _instance(data: dict) -> dict:
     }
 
 
-def _operation(response: dict, name: str) -> dict:
+_OPERATION_TYPES = {
+    "create": "CreateInstance", "start": "StartInstance", "stop": "StopInstance",
+    "reboot": "RebootInstance", "delete": "DeleteInstance",
+}
+_TERMINAL = {"Completed", "Succeeded", "Failed"}
+
+
+def _checked_operation(op: dict, name: str, action: str, region: str, operation_id: str | None = None) -> dict:
+    """初次回执可能省略动作，后续查证必须匹配原操作编号和动作。"""
+    identifier = op.get("id")
+    status = op.get("status")
+    expected_type = _OPERATION_TYPES[action]
+    location = op.get("location", {})
+    if (
+        not isinstance(identifier, str) or not identifier.strip() or len(identifier) > 128
+        or (operation_id is not None and identifier != operation_id)
+        or op.get("resourceType") != "Instance" or op.get("resourceName") != name
+        or op.get("operationType", expected_type if operation_id is None else None) != expected_type
+        or location.get("regionName", region) != region
+        or status not in _TERMINAL | {"NotStarted", "Started"}
+        or ("isTerminal" in op and op["isTerminal"] is not (status in _TERMINAL))
+        or (status != "Failed" and (op.get("errorCode") or op.get("errorDetails")))
+    ):
+        raise LightsailError("AWS 操作记录与请求不符或状态不明确，请核对云端状态。")
+    return {"operation_id": identifier, "status": status}
+
+
+def _operation(response: dict, name: str, action: str, region: str) -> dict:
     operations = response["operations"]
-    if any(op.get("status") == "Failed" or op.get("errorCode") for op in operations):
+    if any(
+        op.get("resourceType") != "Instance" and (op.get("status") == "Failed" or op.get("errorCode"))
+        for op in operations
+    ):
         raise LightsailError("AWS 报告操作失败，请先刷新并核对实例状态。")
-    for op in operations:
-        if op.get("resourceName") == name and op.get("resourceType") == "Instance":
-            if op.get("id") and op.get("status") in {"NotStarted", "Started", "Completed", "Succeeded"}:
-                return {"operation_id": op["id"], "status": op["status"]}
-    raise LightsailError("AWS 未返回有效的实例操作记录，请先刷新并核对实例状态。")
+    instances = [op for op in operations if op.get("resourceType") == "Instance"]
+    if len(instances) != 1:
+        raise LightsailError("AWS 未返回唯一的实例操作记录，请先刷新并核对实例状态。")
+    result = _checked_operation(instances[0], name, action, region)
+    if result["status"] == "Failed":
+        raise LightsailOperationFailed(result["operation_id"])
+    return result
 
 
 class LightsailClient:
@@ -143,6 +183,25 @@ class LightsailClient:
         return row
 
     @_aws_errors()
+    def require_available_name(self, name: str) -> None:
+        self._before_read()
+        try:
+            self._client.get_instance(instanceName=name)
+        except ClientError as error:
+            if error.response.get("Error", {}).get("Code") == "NotFoundException":
+                return
+            raise
+        raise LightsailError("该区域已存在同名实例，请刷新列表并更换名称。", 409)
+
+    @_aws_errors()
+    def operation(self, operation_id: str, action: str, name: str) -> dict:
+        if action not in _OPERATION_TYPES or not isinstance(operation_id, str) or not operation_id.strip():
+            raise LightsailError("光帆操作类型或编号无效。", 400)
+        self._before_read()
+        op = self._client.get_operation(operationId=operation_id)["operation"]
+        return _checked_operation(op, name, action, self.region, operation_id)
+
+    @_aws_errors()
     def catalog(self) -> dict:
         self._before_read()
         regions = self._client.get_regions(includeAvailabilityZones=True)["regions"]
@@ -185,7 +244,7 @@ class LightsailClient:
             blueprintId=blueprint_id,
             bundleId=bundle_id,
             ipAddressType="dualstack",
-        ), name)
+        ), name, "create", self.region)
 
     @_aws_errors()
     def act(self, action: str, name: str) -> dict:
@@ -197,4 +256,4 @@ class LightsailClient:
         }.get(action)
         if method is None:
             raise LightsailError("不支持的 Lightsail 操作。", 400)
-        return _operation(method(instanceName=name), name)
+        return _operation(method(instanceName=name), name, action, self.region)

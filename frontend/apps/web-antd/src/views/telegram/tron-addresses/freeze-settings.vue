@@ -148,8 +148,9 @@ onBeforeUnmount(() => lifetime.abort());
             </div>
             <p class="hint">监听专用 FullNode 中尚未打包的 USDT 冻结调用。</p>
             <p v-if="!data.pending_available" class="hint">
-              请在 <NetworkSettingsLink /> 开启 TRON 网络，配置交易池节点。
-              HTTPS 节点还需添加到允许访问的主机名单。
+              请确认 TRON 联网配置，并在
+              <NetworkSettingsLink /> 配置交易池节点。 HTTPS
+              节点还需添加到允许访问的主机名单。
             </p>
           </div>
           <Switch
@@ -175,7 +176,7 @@ onBeforeUnmount(() => lifetime.abort());
               Bark 私聊提醒的账号不可选。
             </p>
             <p v-if="!data.sentinel_available" class="hint">
-              请在 <NetworkSettingsLink /> 开启 Telegram 个人账号后台网络。
+              请联系管理员核对 Telegram 个人账号后台联网配置。
             </p>
             <p v-if="missingAccount" role="alert" class="text-destructive">
               当前账号已不可用，请重新选择或关闭采集。

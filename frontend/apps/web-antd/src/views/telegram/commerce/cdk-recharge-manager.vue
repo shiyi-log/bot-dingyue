@@ -15,8 +15,12 @@ import { useAuthStore } from '#/store';
 import CdkCodeList from './cdk-code-list.vue';
 import CdkIssueAction from './cdk-issue-action.vue';
 
-const props = defineProps<{ bot: number; telegramBotId: null | string }>();
-const emit = defineEmits<{ reload: [] }>();
+const props = defineProps<{
+  bot: number;
+  controlsOnly?: boolean;
+  telegramBotId: null | string;
+}>();
+const emit = defineEmits<{ closed: [requestId?: string]; reload: [] }>();
 const auth = useAuthStore();
 const viewer = auth.session?.user?.id;
 const canRead = computed(
@@ -32,6 +36,11 @@ const settingsError = shallowRef('');
 const saveError = shallowRef('');
 let session = 0;
 let controller: AbortController | undefined;
+
+function closed(requestId?: string) {
+  version.value++;
+  emit('closed', requestId);
+}
 
 function invalidateIdentity() {
   settings.value = undefined;
@@ -73,10 +82,10 @@ async function loadSettings() {
       throw new BotApiError(undefined, '充值码设置与所选机器人不一致。');
     }
     settings.value = result;
-  } catch (cause) {
+  } catch (error) {
     if (!signal.aborted)
       settingsError.value = botApiErrorMessage(
-        cause,
+        error,
         '充值码设置加载失败，请重试。',
       );
   } finally {
@@ -131,14 +140,14 @@ async function changeEnabled(enabled: boolean) {
     }
     settings.value = result;
     message.success(enabled ? '充值码渠道已开启' : '充值码渠道已关闭');
-  } catch (cause) {
+  } catch (error) {
     if (owner !== session) return;
-    if (cause instanceof BotApiError && cause.status === 409) {
+    if (error instanceof BotApiError && error.status === 409) {
       invalidateIdentity();
       return;
     }
     saveError.value = botApiErrorMessage(
-      cause,
+      error,
       '未能确认充值码开关状态，请核对最新设置。',
     );
     await loadSettings();
@@ -150,7 +159,10 @@ async function changeEnabled(enabled: boolean) {
 
 <template>
   <template v-if="canRead">
-    <div class="mb-4 flex flex-wrap items-center gap-3">
+    <div
+      class="flex flex-wrap items-center gap-3"
+      :class="{ 'mb-4': !controlsOnly }"
+    >
       <span>充值码渠道</span>
       <template v-if="canManage">
         <Spin v-if="loading" size="small" />
@@ -168,7 +180,7 @@ async function changeEnabled(enabled: boolean) {
           :telegram-bot-id="telegramBotId"
           :enabled="settings.recharge_enabled"
           :disabled="saving"
-          @closed="version++"
+          @closed="closed"
         />
         <span v-if="!telegramBotId">请先绑定机器人身份。</span>
       </template>
@@ -189,12 +201,17 @@ async function changeEnabled(enabled: boolean) {
       :message="settingsError"
     >
       <template #action>
-        <Button v-if="identityChanged" size="small" @click="emit('reload')"
-          >重新选择机器人</Button
-        >
+        <Button v-if="identityChanged" size="small" @click="emit('reload')">
+          重新选择机器人
+        </Button>
         <Button v-else size="small" @click="loadSettings">重试</Button>
       </template>
     </Alert>
-    <CdkCodeList :key="version" :bot="bot" :telegram-bot-id="telegramBotId" />
+    <CdkCodeList
+      v-if="!controlsOnly"
+      :key="version"
+      :bot="bot"
+      :telegram-bot-id="telegramBotId"
+    />
   </template>
 </template>

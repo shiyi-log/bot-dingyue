@@ -17,7 +17,7 @@ LOG_COMPONENT = "botcore.telegram"
 
 
 class Command(BaseCommand):
-    help = "Run one or more Telegram bots (network access is disabled by default)."
+    help = "轮询已启用的 Telegram 机器人。"
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -68,7 +68,7 @@ class Command(BaseCommand):
     def handle(self, *args, **options):
         if not network_enabled("telegram"):
             raise self._command_error(
-                "bot.network_disabled", "Telegram 网络访问未启用。请在运行设置中开启 Telegram Bot API。",
+                "bot.network_disabled", "Telegram 网络访问未启用。请检查 Telegram Bot API 联网配置，在运行设置中核对后台任务。",
             )
 
         local_launcher = options["local_launcher"]
@@ -103,7 +103,7 @@ class Command(BaseCommand):
                     raise self._command_error(
                         "bot.once_interrupted",
                         "单次轮询已中断。请在机器人管理核对启停和凭证，在模块管理检查机器人轮询与投递，"
-                        "并在运行设置检查 Telegram Bot API 许可。开关重新开启后需重新轮询。",
+                        "并核对 Telegram Bot API 许可和运行设置中的任务状态。开关重新开启后需重新轮询。",
                         bot_id=bot.id,
                     )
             self._event("INFO", "bot.once_finished", "单次轮询已完成。", bots=len(bots))

@@ -66,10 +66,23 @@ export interface LightsailCreate {
 
 export interface LightsailOperation {
   operation_id: string;
-  status: string;
+  status:
+    | 'Completed'
+    | 'Failed'
+    | 'NotStarted'
+    | 'Started'
+    | 'Succeeded'
+    | 'Unknown';
 }
 
 export type LightsailAction = 'delete' | 'reboot' | 'start' | 'stop';
+
+export interface LightsailOperationRecord extends LightsailOperation {
+  action: 'create' | LightsailAction;
+  name: string;
+  request_id: string;
+  submitted_at: string;
+}
 
 type AccountFields = Pick<LightsailAccount, 'enabled' | 'name' | 'region'>;
 type Credentials = { access_key_id: string; secret_access_key: string };
@@ -111,7 +124,10 @@ export function addLightsailAccount(data: AccountFields & Credentials) {
 
 export function editLightsailAccount(
   { id, version }: LightsailAccount,
-  changes: (Credentials | { access_key_id?: never; secret_access_key?: never }) &
+  changes: (
+    | Credentials
+    | { access_key_id?: never; secret_access_key?: never }
+  ) &
     Partial<AccountFields>,
 ) {
   return requestBotApi<LightsailAccount>(
@@ -139,9 +155,24 @@ export function getLightsailInstances(
   scope: LightsailScope,
   signal?: AbortSignal,
 ) {
-  return requestBotApi<{ instances: LightsailInstance[] }>(
-    `${path}${scope.account.id}/instances/`,
-    { params: target(scope), signal, timeout: 45_000 },
+  return requestBotApi<{
+    instances: LightsailInstance[];
+    operations?: LightsailOperationRecord[];
+  }>(`${path}${scope.account.id}/instances/`, {
+    params: target(scope),
+    signal,
+    timeout: 45_000,
+  });
+}
+
+export function getLightsailOperation(
+  scope: LightsailScope,
+  requestId: string,
+  signal?: AbortSignal,
+) {
+  return requestBotApi<LightsailOperationRecord>(
+    `${path}${scope.account.id}/operations/${encodeURIComponent(requestId)}/`,
+    { params: target(scope), signal, timeout: 15_000 },
   );
 }
 
@@ -171,6 +202,7 @@ export function actOnLightsailInstance(
   { identity, name }: LightsailInstance,
   action: LightsailAction,
   confirmName: string,
+  requestId: string,
 ) {
   return requestBotApi<LightsailOperation>(
     `${path}${scope.account.id}/actions/`,
@@ -182,7 +214,7 @@ export function actOnLightsailInstance(
         ...(action === 'delete' ? { confirm_name: confirmName } : {}),
         identity,
         name,
-        request_id: lightsailRequestId(),
+        request_id: requestId,
       },
       method: 'POST',
       timeout: 45_000,

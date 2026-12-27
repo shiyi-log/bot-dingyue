@@ -67,10 +67,10 @@ class Command(BaseCommand):
             enabled = True
         if not enabled:
             if not local_launcher:
-                raise CommandError("TRON network is disabled. 请在运行设置中开启 TRON 只读网络。")
+                raise CommandError("TRON network is disabled. 请核对 TRON 网络许可和运行设置中的后台任务。")
             write_runtime_event(
                 self.stdout, LOG_COMPONENT, "INFO", "tron.monitor_disabled",
-                "TRON 资源监控未启动，请在运行设置中开启 TRON 只读网络。",
+                "TRON 资源监控未启动，请核对 TRON 网络许可和运行设置中的后台任务。",
             )
             return
 

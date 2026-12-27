@@ -15,6 +15,7 @@ import { BotApiError } from '#/api/bot-api-error';
 import ButtonSettings from './index.vue';
 
 const api = vi.hoisted(() => ({
+  addReadingKeyboardApi: vi.fn(),
   createButtonPresetApi: vi.fn(),
   createTelegramBotButtonApi: vi.fn(),
   deleteTelegramBotButtonApi: vi.fn(),
@@ -128,6 +129,13 @@ const idModules = [
   { hint: '自己的 Telegram 用户 ID', label: '查询用户 ID', module: 'user_id' },
   { hint: '当前群组的 ID', label: '查询群组 ID', module: 'group_id' },
   { hint: '转发带来源的频道消息', label: '查询频道 ID', module: 'channel_id' },
+] as const;
+
+const readingModules = [
+  { label: '每日签到', module: 'checkin' },
+  { label: '我的积分', module: 'points' },
+  { label: '积分兑换', module: 'redeem' },
+  { label: '阅读订阅', module: 'subscribe' },
 ] as const;
 
 function field(labelText: string) {
@@ -360,6 +368,181 @@ describe('Telegram 按钮显示位置', () => {
       );
     },
   );
+});
+
+describe('Telegram 阅读键盘', () => {
+  it.each(readingModules)(
+    '$label 默认放到底部键盘，保留原有布局并允许自定义回调文案',
+    async ({ label, module }) => {
+      api.getTelegramBotApi.mockResolvedValue(visibilityBot);
+      api.getTelegramBotButtonsApi.mockResolvedValue(page([keyboardButton]));
+      api.createTelegramBotButtonApi.mockResolvedValue({});
+      await mountSettings(visibilityBot.id);
+      await vi.waitFor(() => expect(button('新增按钮').disabled).toBe(false));
+      button('新增按钮').click();
+      await vi.waitFor(() => expect(field('按钮类型')).toBeDefined());
+      await chooseOption('按钮类型', label);
+      await vi.waitFor(() => {
+        expect(field('显示位置').textContent).toContain('底部键盘');
+        expect(field('行号').querySelector('input')?.value).toBe('2');
+      });
+      expect(field('按钮类型').textContent).toContain(`/${module}`);
+      expect(field('按钮文字').querySelector('input')?.value).toBe(label);
+      await enterText('回调文案', '读者专属\n{content}');
+      button('保存').click();
+      await vi.waitFor(() =>
+        expect(api.createTelegramBotButtonApi).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            bot: visibilityBot.id,
+            callback_text: '读者专属\n{content}',
+            module,
+            parent: null,
+            placement: 'keyboard',
+            row: 2,
+            text: label,
+            url: '',
+          }),
+        ),
+      );
+    },
+  );
+
+  it('切换功能时保留自定义的按钮文字和显式选择的显示位置', async () => {
+    api.getTelegramBotApi.mockResolvedValue(visibilityBot);
+    api.getTelegramBotButtonsApi.mockResolvedValue(page([]));
+    api.createTelegramBotButtonApi.mockResolvedValue({});
+    await mountSettings(visibilityBot.id);
+    await vi.waitFor(() => expect(button('新增按钮').disabled).toBe(false));
+    button('新增按钮').click();
+    await vi.waitFor(() => expect(field('按钮类型')).toBeDefined());
+    await enterText('按钮文字', '我的阅读中心');
+    await chooseOption('按钮类型', '每日签到');
+    await chooseOption('显示位置', '消息按钮');
+    await chooseOption('按钮类型', '阅读订阅');
+    expect(field('按钮文字').querySelector('input')?.value).toBe(
+      '我的阅读中心',
+    );
+    expect(field('显示位置').textContent).toContain('消息按钮');
+    button('保存').click();
+    await vi.waitFor(() =>
+      expect(api.createTelegramBotButtonApi).toHaveBeenCalledWith(
+        expect.objectContaining({
+          module: 'subscribe',
+          placement: 'inline',
+          text: '我的阅读中心',
+        }),
+      ),
+    );
+  });
+
+  it('阅读模块关闭后隐藏新增选项，旧配置仍可辨认和编辑', async () => {
+    moduleEnabled.mockImplementation((key) => key !== 'reading');
+    api.getTelegramBotApi.mockResolvedValue(visibilityBot);
+    api.getTelegramBotButtonsApi.mockResolvedValue(
+      page([
+        { ...keyboardButton, module: 'points', text: '账户积分', url: '' },
+      ]),
+    );
+    await mountSettings(visibilityBot.id);
+    await vi.waitFor(() => {
+      expect(document.querySelector('tbody')?.textContent).toContain(
+        '我的积分',
+      );
+      expect(document.querySelector('tbody')?.textContent).toContain(
+        '模块停用',
+      );
+    });
+    expect(document.body.textContent).not.toContain('添加阅读键盘');
+    button('新增按钮').click();
+    await vi.waitFor(() => expect(field('按钮类型')).toBeDefined());
+    openSelect('按钮类型');
+    await vi.waitFor(() => {
+      const options = [
+        ...document.querySelectorAll('.ant-select-item-option'),
+      ].map((option) => option.textContent?.trim());
+      expect(options).toContain('个人中心');
+      for (const { label } of readingModules)
+        expect(options).not.toContain(label);
+    });
+  });
+
+  it('只读账号看不到添加阅读键盘入口', async () => {
+    can.mockImplementation((permission) => permission !== 'buttons.manage');
+    api.getTelegramBotApi.mockResolvedValue(visibilityBot);
+    api.getTelegramBotButtonsApi.mockResolvedValue(page([]));
+    await mountSettings(visibilityBot.id);
+    await vi.waitFor(() =>
+      expect(visibilitySwitch('显示底部键盘')).toBeDefined(),
+    );
+    expect(document.body.textContent).not.toContain('添加阅读键盘');
+    expect(api.addReadingKeyboardApi).not.toHaveBeenCalled();
+  });
+
+  it('一键添加只提交当前机器人一次，完成后刷新按钮列表', async () => {
+    const pending = pendingSave<{ created: number; existing: number }>();
+    api.getTelegramBotApi.mockResolvedValue(visibilityBot);
+    api.getTelegramBotButtonsApi
+      .mockResolvedValueOnce(page([]))
+      .mockResolvedValue(
+        page(
+          readingModules.map(({ module, label }, index) => ({
+            ...keyboardButton,
+            id: index + 1,
+            module,
+            text: label,
+            url: '',
+            row: 1 + Math.floor(index / 2),
+            position: 1 + (index % 2),
+          })),
+        ),
+      );
+    api.addReadingKeyboardApi.mockReturnValueOnce(pending.promise);
+    await mountSettings(visibilityBot.id);
+    await vi.waitFor(() => expect(button('添加阅读键盘').disabled).toBe(false));
+    const shortcut = button('添加阅读键盘');
+    shortcut.click();
+    shortcut.click();
+    await nextTick();
+    expect(api.addReadingKeyboardApi).toHaveBeenCalledExactlyOnceWith(
+      visibilityBot.id,
+    );
+    expect(button('新增按钮').disabled).toBe(true);
+    pending.resolve({ created: 4, existing: 0 });
+    await vi.waitFor(() => {
+      const list = document.querySelector('tbody')?.textContent;
+      for (const { label } of readingModules) expect(list).toContain(label);
+    });
+    expect(api.getTelegramBotButtonsApi).toHaveBeenCalledTimes(2);
+    expect(api.updateTelegramBotApi).not.toHaveBeenCalled();
+    expect(api.createTelegramBotButtonApi).not.toHaveBeenCalled();
+  });
+
+  it('添加失败显示冲突原因，换机器人后忽略旧保存响应', async () => {
+    const pending = pendingSave<{ created: number; existing: number }>();
+    api.getTelegramBotApi.mockImplementation(async (id: number) => ({
+      ...visibilityBot,
+      id,
+    }));
+    api.getTelegramBotButtonsApi.mockResolvedValue(page([]));
+    api.addReadingKeyboardApi
+      .mockRejectedValueOnce(new BotApiError(409, '已有同名底部键盘按钮'))
+      .mockReturnValueOnce(pending.promise);
+    const router = await mountSettings(visibilityBot.id);
+    await vi.waitFor(() => expect(button('添加阅读键盘').disabled).toBe(false));
+    button('添加阅读键盘').click();
+    await vi.waitFor(() =>
+      expect(document.body.textContent).toContain('已有同名底部键盘按钮'),
+    );
+    button('添加阅读键盘').click();
+    await router.replace({ query: { bot: '20' } });
+    await vi.waitFor(() => expect(button('添加阅读键盘').disabled).toBe(false));
+    pending.resolve({ created: 0, existing: 4 });
+    await pending.promise;
+    await nextTick();
+    expect(api.getTelegramBotButtonsApi).toHaveBeenCalledTimes(2);
+    expect(document.body.textContent).not.toContain('保留已有 4 个');
+    expect(document.body.textContent).not.toContain('已有同名底部键盘按钮');
+  });
 });
 
 describe('Telegram 按钮显示开关', () => {

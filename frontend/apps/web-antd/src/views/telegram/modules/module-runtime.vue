@@ -152,7 +152,7 @@ const unavailable = computed(
           请联系具名员工超级管理员核对
         </template>
         <template v-else>请核对</template>
-        <NetworkSettingsLink /> 中的许可与任务状态。
+        联网配置，并在 <NetworkSettingsLink /> 查看任务状态。
       </p>
     </template>
   </div>

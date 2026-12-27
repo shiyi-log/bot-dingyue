@@ -201,6 +201,25 @@ class BarkMenuTests(TestCase):
         self.assertFalse(SupportReplyDraft.objects.exists())
         self.assertFalse(BarkSetupDraft.objects.exists())
 
+    def test_reading_keyboard_does_not_bind_a_key_or_send_text_to_support_customer(self):
+        ModuleSwitch.objects.create(key="reading", enabled=True)
+        self.bot.buttons.create(placement="keyboard", text="DailyCheckin", module="checkin")
+        keys = self.buttons(self.process(self.message("/bark", user_id=51)))
+        self.process(self.click(keys["设置设备密钥"], user_id=51))
+        reply = self.process(self.message("DailyCheckin", user_id=51))
+        self.assertIn("签到成功", reply["text"])
+        self.assertTrue(BarkSetupDraft.objects.get().activated)
+        self.assertFalse(BarkBinding.objects.exists())
+
+        self.process(self.message("/cancel", user_id=51))
+        self.create_support_reply_draft(51)
+        reply = self.process(self.message("DailyCheckin", user_id=51))
+        self.assertIn("已签到", reply["text"])
+        self.assertTrue(SupportReplyDraft.objects.exists())
+        self.assertEqual(PrivateSupportTask.objects.count(), 1)
+        self.process(self.message("DailyCheckin", user_id=51, reply_to_message={"message_id": 2002}))
+        self.assertEqual(PrivateSupportTask.objects.count(), 2)
+
     def test_cancel_without_an_input_state_explains_that_nothing_was_cancelled(self):
         cancelled = self.process(self.message("/cancel"))
         self.assertIn("当前没有可取消的输入", cancelled["text"])

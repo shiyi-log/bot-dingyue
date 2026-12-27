@@ -54,6 +54,7 @@ _OPERATIONS = {
     ("telegram-bot-detail", "DELETE"): ("bots", "delete"),
     ("telegram-bot-clone", "POST"): ("bots", "clone"),
     ("telegram-bot-button-list", "POST"): ("bot-buttons", "create"),
+    ("telegram-bot-button-reading-keyboard", "POST"): ("bot-buttons", "create"),
     ("telegram-bot-button-preset-list", "POST"): ("bot-buttons", "create"),
     ("telegram-bot-button-detail", "PUT"): ("bot-buttons", "update"),
     ("telegram-bot-button-detail", "PATCH"): ("bot-buttons", "update"),

@@ -3,7 +3,7 @@
 from rest_framework import serializers
 
 from botcore.lightsail.client import available_regions
-from botcore.models import LightsailAccount
+from botcore.models import LightsailAccount, LightsailOperation
 
 
 class AccountOutput(serializers.ModelSerializer):
@@ -12,10 +12,21 @@ class AccountOutput(serializers.ModelSerializer):
         fields = ("id", "name", "region", "enabled", "access_key_hint", "version", "updated_at")
 
 
+class OperationOutput(serializers.ModelSerializer):
+    name = serializers.CharField(source="instance_name", read_only=True)
+
+    class Meta:
+        model = LightsailOperation
+        fields = ("request_id", "name", "action", "operation_id", "status", "submitted_at")
+        read_only_fields = fields
+
+
 class StrictInput(serializers.Serializer):
     def to_internal_value(self, data):
         if not isinstance(data, dict) or set(data).difference(self.fields):
             raise serializers.ValidationError({"detail": "请求包含未知字段或格式不正确。"})
+        if hasattr(data, "getlist") and any(len(data.getlist(key)) != 1 for key in data):
+            raise serializers.ValidationError({"detail": "请求参数不能重复。"})
         return super().to_internal_value(data)
 
 

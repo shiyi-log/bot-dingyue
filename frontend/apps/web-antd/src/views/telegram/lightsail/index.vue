@@ -19,7 +19,6 @@ import { getNetworkControlsApi } from '#/api/network-control';
 import { useAuthStore } from '#/store';
 
 import ManagementPage from '../components/management-page.vue';
-import NetworkSettingsLink from '../components/network-settings-link.vue';
 import { useLiveStatus } from '../use-live-status';
 import AccountEditor from './account-editor.vue';
 import InstanceList from './instance-list.vue';
@@ -128,7 +127,7 @@ onDeactivated(() => {
 <template>
   <ManagementPage
     title="AWS 光帆"
-    description="选择 AWS 账号和区域，查看或管理该区域的 Lightsail 实例。"
+    description="按账号和区域管理 Lightsail 服务器，创建、启动、停止或删除实例。"
   >
     <Alert
       v-if="!allowed"
@@ -202,11 +201,50 @@ onDeactivated(() => {
             />
             <Button @click="refresh++">刷新账号</Button>
           </div>
-          <Empty
-            v-else
-            description="还没有 AWS 账号，请先添加 IAM 访问密钥。"
-            :image="Empty.PRESENTED_IMAGE_SIMPLE"
-          />
+          <div v-else class="setup">
+            <Empty :image="Empty.PRESENTED_IMAGE_SIMPLE">
+              <template #description>
+                <strong>还没有 AWS 账号</strong>
+                <p>添加专用 IAM 访问密钥后，选择区域即可查看已有实例。</p>
+              </template>
+            </Empty>
+            <div class="setup-actions">
+              <div>
+                <strong>创建服务器</strong>
+                <p>选择可用区、镜像和套餐，核对月费后再确认创建。</p>
+              </div>
+              <div>
+                <strong>启动与停止</strong>
+                <p>
+                  根据实例状态操作。停机仍会计费，重新启动时公网 IP 可能变化。
+                </p>
+              </div>
+              <div>
+                <strong>删除服务器</strong>
+                <p>
+                  先备份数据，再输入完整实例名称确认删除。操作结果可在最近操作中查询。
+                </p>
+              </div>
+            </div>
+            <details>
+              <summary>所需的 IAM 权限</summary>
+              <p>按实际需要授予以下 Lightsail 权限，避免使用根账号密钥。</p>
+              <dl class="permissions">
+                <dt>查询与跟踪</dt>
+                <dd>
+                  lightsail:GetInstances、lightsail:GetInstance、lightsail:GetOperation
+                </dd>
+                <dt>创建</dt>
+                <dd>
+                  lightsail:GetRegions、lightsail:GetBlueprints、lightsail:GetBundles、lightsail:CreateInstances
+                </dd>
+                <dt>实例操作</dt>
+                <dd>
+                  lightsail:StartInstance、lightsail:StopInstance、lightsail:RebootInstance、lightsail:DeleteInstance
+                </dd>
+              </dl>
+            </details>
+          </div>
           <Alert
             v-if="liveNetwork === null"
             class="mt-3"
@@ -219,11 +257,11 @@ onDeactivated(() => {
             class="mt-3"
             type="info"
             show-icon
-            message="AWS 网络调用已关闭，可以管理账号，暂时无法查询或操作实例。"
+            message="AWS 光帆联网已关闭，可以管理账号，暂时无法查询或操作实例。"
           >
             <template #description>
-              请在 <NetworkSettingsLink /> 开启 AWS
-              光帆网络。关闭网络不会停止已有实例或计费。
+              请联系管理员核对 AWS
+              光帆联网配置。关闭网络不会停止已有实例或计费。
             </template>
           </Alert>
           <Alert
@@ -260,6 +298,39 @@ onDeactivated(() => {
 </template>
 
 <style scoped>
+.setup p {
+  margin: 6px 0 0;
+  color: var(--bot-muted);
+}
+
+.setup-actions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 190px), 1fr));
+  gap: 20px;
+  padding-block: 20px;
+  margin-top: 16px;
+  border-block: 1px solid var(--ant-color-border-secondary, #80808035);
+}
+
+.setup summary {
+  padding-top: 16px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.permissions {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 6px 18px;
+  margin: 12px 0 0;
+  overflow-wrap: anywhere;
+}
+
+.permissions dd {
+  margin: 0;
+  font-family: monospace;
+}
+
 .account-filter {
   width: min(100%, 22rem);
 }

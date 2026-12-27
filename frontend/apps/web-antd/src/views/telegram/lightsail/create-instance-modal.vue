@@ -25,9 +25,13 @@ import {
   lightsailRequestId,
 } from '#/api/lightsail';
 
-const props = defineProps<{ scope: LightsailScope }>();
+const props = defineProps<{
+  excludedNames?: string[];
+  scope: LightsailScope;
+}>();
 const emit = defineEmits<{
   cancel: [];
+  dispatch: [request: { name: string; request_id: string }];
   submitted: [result: LightsailOperation];
   uncertain: [message: string];
 }>();
@@ -114,10 +118,14 @@ const plan = computed(() =>
 const validName = computed(() =>
   /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,253}[a-zA-Z0-9]$/u.test(name.value.trim()),
 );
+const duplicate = computed(() =>
+  props.excludedNames?.includes(name.value.trim()),
+);
 const ready = computed(
   () =>
     props.scope.account.enabled &&
     validName.value &&
+    !duplicate.value &&
     !!plan.value &&
     !!zone.value &&
     catalog.value?.zones.includes(zone.value),
@@ -143,13 +151,17 @@ async function submit() {
     return;
   saving.value = true;
   try {
+    const request = {
+      name: name.value.trim(),
+      request_id: lightsailRequestId(),
+    };
+    emit('dispatch', request);
     const result = await createLightsailInstance(props.scope, {
+      ...request,
       blueprint_id: blueprintId.value,
       bundle_id: plan.value.id,
       confirm: true,
-      name: name.value.trim(),
       price: plan.value.price,
-      request_id: lightsailRequestId(),
       zone: zone.value,
     });
     emit('submitted', result);
@@ -171,7 +183,10 @@ async function submit() {
       // 账号或套餐价格已变化，旧目录不得再次用于确认。
       catalog.value = undefined;
     }
-    error.value = botApiErrorMessage(error_, '未能创建实例，请检查配置后重试。');
+    error.value = botApiErrorMessage(
+      error_,
+      '未能创建实例，请检查配置后重试。',
+    );
   }
 }
 </script>
@@ -192,6 +207,12 @@ async function submit() {
         <span>{{ scope.region }}</span>
       </div>
       <Alert v-if="error" type="error" :message="error" show-icon />
+      <Alert
+        v-if="duplicate"
+        type="warning"
+        message="该区域已有同名实例或正在处理同名操作，请更换名称。"
+        show-icon
+      />
       <Spin v-if="loading" class="py-10" />
       <template v-else-if="catalog">
         <template v-if="!reviewing">
@@ -204,9 +225,10 @@ async function submit() {
               :maxlength="255"
               autocomplete="off"
               placeholder="例如 web-01"
-              :status="name && !validName ? 'error' : undefined"
+              :status="name && (!validName || duplicate) ? 'error' : undefined"
             />
-            <small>2–255 个字符，首尾为英文字母或数字，中间也可用点、下划线或连字符。</small>
+            <small>2–255
+              个字符，首尾为英文字母或数字，中间也可用点、下划线或连字符。</small>
           </div>
           <div class="grid grid-cols-1 gap-1">
             <label for="lightsail-zone">可用区</label>

@@ -32,7 +32,7 @@ from botcore.commerce.services import (
     place_order,
     shop_summary,
 )
-from botcore.models import TelegramBotButton, TelegramUser
+from botcore.models import TelegramBotButton, TelegramReadingSettings, TelegramUser
 from botcore.modules import module_enabled
 from botcore.tron.telegram_message import TELEGRAM_TEXT_LIMIT, telegram_text_length
 
@@ -73,9 +73,9 @@ def parse_shop_callback(data: str) -> ShopCallback | None:
     identifier = int(argument)
     if action in PAGE_ACTIONS and 1 <= identifier <= MAX_PAGE and quantity is None:
         return ShopCallback(button_id, action, identifier)
-    if action in {"pick", "renew"} and is_valid_update_id(identifier) and quantity is None:
+    if action in {"pick", "renew", "read"} and is_valid_update_id(identifier) and quantity is None:
         return ShopCallback(button_id, action, identifier)
-    if action in {"quote", "plan"} and is_valid_update_id(identifier) and quantity and int(quantity) in QUANTITIES:
+    if action in {"quote", "plan", "readplan"} and is_valid_update_id(identifier) and quantity and int(quantity) in QUANTITIES:
         return ShopCallback(button_id, action, identifier, int(quantity))
     return None
 
@@ -83,6 +83,25 @@ def parse_shop_callback(data: str) -> ShopCallback | None:
 def _key(button_id: int, text: str, action: str, *arguments: int | str) -> dict[str, str]:
     data = ":".join(["shop", str(button_id), action, *map(str, arguments)])
     return {"text": text, "callback_data": data}
+
+
+def subscription_product_key(product: ShopProduct) -> dict[str, str] | None:
+    """阅读入口只打开已有商城商品详情，库存、报价和下单仍由商城处理。"""
+    from botcore.bot.button_layout import private_module_entries
+
+    if not product.enabled or not product.subscription_days or not module_enabled("commerce", "products", "subscriptions"):
+        return None
+    for button in private_module_entries(product.bot_id, module=TelegramBotButton.Module.SHOP):
+        if submenu_action_enabled(button, "products"):
+            return _key(button.pk, "查看付费套餐", "read", product.pk)
+    return None
+
+
+def _reading_offer(owner: ShopOwner, product_id: int) -> bool:
+    return module_enabled("reading", "commerce", "products", "subscriptions") and TelegramReadingSettings.objects.filter(
+        bot_id=owner.bot_id, bot__telegram_id=owner.telegram_bot_id, paid_product_id=product_id,
+        paid_product__bot_id=owner.bot_id, paid_product__subscription_days__gt=0, paid_product__service__isnull=True,
+    ).exists()
 
 
 def _page_rows(button_id: int, action: str, page: int, has_next: bool) -> list[list[dict[str, str]]]:
@@ -215,6 +234,9 @@ def _subscription_hint(subscription: ShopSubscription | None) -> str:
 
 
 def _pick_product(owner: ShopOwner, button_id: int, callback: ShopCallback) -> Reply:
+    reading = callback.action in {"read", "readplan"}
+    if reading and not _reading_offer(owner, callback.argument):
+        return menu_reply(owner.telegram_user_id, "阅读套餐已变更，请发送 /subscribe 重新查看。")
     product = _products(owner).filter(pk=callback.argument).first()
     quantity = callback.quantity
     back = [_key(button_id, "返回商品列表", "products", 1)]
@@ -245,6 +267,9 @@ def _pick_product(owner: ShopOwner, button_id: int, callback: ShopCallback) -> R
                 _subscription_hint(subscription),
             ])
         unit, action = ("份", "plan") if product.subscription_days else ("件", "quote")
+        if reading:
+            details.append("开通后可阅读本机器人所有频道的付费文章。")
+            action = "readplan"
         options = [
             _key(button_id, f"{option} {unit}", action, product.pk, option)
             for option in QUANTITIES if remaining is None or option <= remaining
@@ -255,12 +280,12 @@ def _pick_product(owner: ShopOwner, button_id: int, callback: ShopCallback) -> R
     if remaining is not None and remaining < quantity:
         return menu_reply(owner.telegram_user_id, "商品库存不足。", [back])
 
-    return _quote(owner, button_id, product, quantity, subscription, back)
+    return _quote(owner, button_id, product, quantity, subscription, back, reading=reading)
 
 
 def _quote(
     owner: ShopOwner, button_id: int, product: ShopProduct, quantity: int,
-    subscription: ShopSubscription | None, back: list[dict[str, str]],
+    subscription: ShopSubscription | None, back: list[dict[str, str]], *, reading: bool = False,
 ) -> Reply:
     now = timezone.now()
     expired = list(ShopQuote.objects.filter(expires_at__lte=now).order_by("expires_at").values_list(
@@ -271,12 +296,14 @@ def _quote(
     user, _ = TelegramUser.objects.get_or_create(telegram_id=owner.telegram_user_id)
     quote = ShopQuote.objects.create(
         button_id=button_id, telegram_bot_id=owner.telegram_bot_id, user=user, product=product,
-        product_name=product.name, subscription_days=product.subscription_days,
+        product_name=product.name, subscription_days=product.subscription_days, reading_required=reading,
         service_id=product.service_id, reminder_limit=product.reminder_limit,
         quantity=quantity, currency=product.currency, price_sun=product.price_sun, expires_at=now + QUOTE_LIFETIME,
     )
     total = f"{format_sun(quote.price_sun * quote.quantity)} {quote.currency}"
     lines = ["确认订单", f"商品：{product_label(quote.product_name)}"]
+    if reading:
+        lines.append("本机器人所有频道的付费文章，不含免费层或积分层。")
     if quote.subscription_days:
         lines.extend([
             subscription_term(quote.subscription_days, quote.quantity),
@@ -303,6 +330,9 @@ def _confirm_order(owner: ShopOwner, button: TelegramBotButton, quote_id: UUID) 
     back = [_key(button_id, "返回商城", "home")]
     if quote is None:
         return menu_reply(owner.telegram_user_id, "报价已失效，请重新选择商品。", [back])
+    # commit 入口与阅读配置写入在同一事务内先锁机器人。报价来源只从数据库读取。
+    if quote.reading_required and not _reading_offer(owner, quote.product_id):
+        return menu_reply(owner.telegram_user_id, "阅读套餐已变更，本次未扣款。请发送 /subscribe 重新查看。")
     # 关停订阅前生成的报价仍可能有效，扣款前必须按原报价类型复核。
     if quote.subscription_days and not module_enabled("subscriptions"):
         return menu_reply(owner.telegram_user_id, "商品订阅已停用。", [back])
@@ -357,7 +387,7 @@ def shop_menu_reply(
             return _product_list(owner, button.pk, callback.argument)
         case "subs":
             return _subscriptions(owner, button.pk, callback.argument)
-        case "pick" | "quote" | "renew" | "plan":
+        case "pick" | "quote" | "renew" | "plan" | "read" | "readplan":
             return _pick_product(owner, button.pk, callback)
         case "commit":
             return _confirm_order(owner, button, callback.argument)

@@ -23,6 +23,7 @@ from collections.abc import Callable
 
 from botcore.middleware.base import Handler, MessageContext
 from botcore.modules import module_enabled
+from botcore.reading import READING_COMMANDS
 
 
 class CommandRegistry:
@@ -63,6 +64,7 @@ class CommandRegistry:
 
 command_registry = CommandRegistry()
 _COMMAND_MODULES = {
+    **dict.fromkeys(READING_COMMANDS, "reading"),
     "/id": "id_query", "/chatid": "id_query", "/monitor": "tron",
     "/notify": "private_notices", "/notifications": "notifications", "/bark": "bark",
     "/888": "price_888", "/uprice": "usdt_price", "/shop_recharge": "recharge", "/cdk": "commerce",
@@ -185,6 +187,16 @@ def _reminders_command(context: MessageContext) -> None:
     from botcore.bot.reminder_menu import reminder_command_reply
 
     context.replies.append(reminder_command_reply(context))
+
+
+@command_registry.register("/checkin")
+@command_registry.register("/points")
+@command_registry.register("/redeem")
+@command_registry.register("/subscribe")
+def _reading_command(context: MessageContext) -> None:
+    from botcore.reading.menu import point_command
+
+    point_command(context)
 
 
 def dispatch_middleware(context: MessageContext, next_handler: Handler) -> None:

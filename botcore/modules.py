@@ -28,13 +28,13 @@ ACCOUNT_LOGIN_MODULE = "telegram_account_network"
 
 MODULES = {
     "telegram": Module(
-        "机器人轮询与投递", "Telegram", "关闭后保留机器人编辑和启停设置。重开后还需在运行设置允许 Bot API、启用对应机器人并等待新心跳。",
+        "机器人轮询与投递", "Telegram", "关闭后保留机器人编辑和启停设置。重开后请确认 Bot API 联网许可和机器人启停状态，等待新心跳。",
     ),
     "accounts": Module("Telegram 账号", "Telegram", "关闭个人账号管理及账号网络功能。"),
     ACCOUNT_LOGIN_MODULE: Module(
         "Telegram 账号登录与会话检查", "Telegram",
         "允许从后台手动发送验证码、提交登录步骤和检查会话，不会启动个人账号后台监听。",
-        ("accounts",), default=False,
+        ("accounts",),
     ),
     "buttons": Module(
         "按钮设置", "Telegram", "机器人按钮和键盘设置常驻。按钮实际执行仍按所属可选业务模块判断。",
@@ -53,6 +53,11 @@ MODULES = {
         ("broadcasts", "private_notices"),
     ),
     "support": Module("私聊客服", "Telegram", "暂停私聊客服转发、回复和客服接收者配置。", ("telegram",)),
+    "reading": Module(
+        "Telegram 限时阅读", "Telegram",
+        "管理频道摘要、受限全文和分享奖励。奖励可单独暂停，已有阅读有效期继续生效。",
+        ("telegram",), default=False,
+    ),
     "profile": Module("个人中心", "Telegram", "停用个人中心及余额明细入口。"),
     "private_notices": Module("私聊通知", "通知", "暂停秘书模式私聊消息的接收和第三方投递。"),
     "notifications": Module("通知管理", "通知", "停用机器人内的通知偏好设置，已保存偏好继续生效。"),
@@ -78,7 +83,7 @@ CORE_MODULES = frozenset(key for key, spec in MODULES.items() if not spec.switch
 
 
 def account_network_from_environment() -> bool:
-    return os.environ.get("ENABLE_TELEGRAM_ACCOUNT_NETWORK") == "1"
+    return os.environ.get("ENABLE_TELEGRAM_ACCOUNT_NETWORK", "1") == "1"
 
 
 def _configured(rows, key):

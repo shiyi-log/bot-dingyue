@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import sleep
 
-from .releases import Release, ReleaseError, ReleaseSource
+from .releases import PROJECT, Release, ReleaseError, ReleaseSource, installed_release
 from .runtime import MigrationMode, Runtime, RuntimeFailure
 from .state import TERMINAL_STATUSES, Job, State, StateError, sync_directory
 
@@ -87,9 +87,9 @@ class Supervisor:
     def prepare(self, release: Release) -> Path:
         target = self.state.releases / release.version
         marker = target / ".installed.json"
-        identity = asdict(release)
-        if marker.is_file():
-            if json.loads(marker.read_bytes()) != identity:
+        identity = {"project": PROJECT, **asdict(release)}
+        if marker.is_file() or marker.is_symlink():
+            if target.is_symlink() or installed_release(target) != release:
                 raise RuntimeFailure("目标版本与已下载的发行记录不一致。")
             return target
         if target.exists():
@@ -120,6 +120,7 @@ class Supervisor:
         return self.state.backups / f"{job.id}.sqlite3"
 
     def restore_source(self, job: Job) -> None:
+        installed_release(self.state.releases / job.source_version)
         self.runtime.stop()
         restore(self.state.database, self.backup_path(job))
         self.state.activate(job.source_version)

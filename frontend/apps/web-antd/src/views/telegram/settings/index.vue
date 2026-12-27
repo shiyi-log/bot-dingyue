@@ -217,7 +217,7 @@ async function saveSettings(section: Section) {
   }
 }
 
-// 网络页独立加载。返回基础设置时保留未提交的凭据和表单草稿。
+// 后台任务独立加载。返回基础设置时保留未提交的凭据和表单草稿。
 watch(
   tab,
   (value) => {
@@ -232,7 +232,7 @@ watch(
 
 <template>
   <ManagementPage
-    description="管理外部网络调用、后台任务、Telegram 凭据、TRON 只读监控与数据库连接"
+    description="查看后台任务，管理 Telegram 凭据、TRON 只读监控、节点与通知参数和数据库连接"
     title="运行设置"
   >
     <Segmented
@@ -240,7 +240,7 @@ watch(
       :value="tab"
       :options="[
         { label: '基础设置', value: 'general' },
-        { label: '网络调用', value: 'network' },
+        { label: '后台任务', value: 'network' },
       ]"
       aria-label="运行设置分类"
       role="radiogroup"
@@ -313,15 +313,15 @@ watch(
             />
           </FormItem>
           <p class="settings-note">
-            在
+            手动登录和会话检查可在「Telegram 账号」管理。请在
             <Button
               type="link"
               class="settings-link"
               @click="changeTab('network')"
             >
-              网络调用
+              后台任务
             </Button>
-            中分别管理手动登录和个人账号后台网络。
+            查看账号监听状态。
           </p>
           <SettingsSave
             v-if="loaded"
@@ -355,7 +355,7 @@ watch(
               class="settings-monitor-toggle"
               label="启用 TRON 地址监控"
               name="tron_monitor_enabled"
-              extra="只控制定时资源采样。网络与扫块状态请到「网络调用」查看。"
+              extra="只控制定时资源采样。请在「后台任务」查看采样与扫块状态。"
             >
               <Switch
                 v-model:checked="form.tron_monitor_enabled"

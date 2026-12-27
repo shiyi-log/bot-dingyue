@@ -12,7 +12,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "执行数据库迁移，启动 Django、Vben 和网络任务监督进程。"
-            "运行设置中的网络开关会动态启停对应任务，未配置时默认关闭。"
+            "网络许可默认开启。监督器根据许可、模块和机器人状态调度任务。"
         )
     )
     parser.add_argument(

@@ -49,6 +49,7 @@ import {
 
 import { BotApiError, botApiErrorMessage } from '#/api/bot-api-error';
 import {
+  addReadingKeyboardApi,
   createTelegramBotButtonApi,
   deleteTelegramBotButtonApi,
   getTelegramBotApi,
@@ -72,6 +73,7 @@ import {
   buttonPlacements,
   canHaveChildren,
   entryModules,
+  isReadingButton,
   loadButtonPages,
   maxPositions,
   maxRows,
@@ -101,8 +103,13 @@ const router = useRouter();
 const saving = ref(false);
 const changingBot = ref(false);
 const checkingKeyboard = ref(false);
+const addingReadingKeyboard = ref(false);
 const buttonsBusy = computed(
-  () => changingBot.value || saving.value || checkingKeyboard.value,
+  () =>
+    changingBot.value ||
+    saving.value ||
+    checkingKeyboard.value ||
+    addingReadingKeyboard.value,
 );
 const modalOpen = ref(false);
 const editingButton = shallowRef<TelegramBotButton>();
@@ -139,6 +146,7 @@ const buttonDefaults: Required<Omit<TelegramBotButtonPayload, 'bot'>> = {
   url: '',
 };
 const form = reactive({ ...buttonDefaults });
+const placementChosen = shallowRef(false);
 const presetOpen = shallowRef(false);
 const createdPresets = shallowRef<ButtonPreset[]>([]);
 const missingPreset = computed(() => form.module === 'preset' && !form.preset);
@@ -187,8 +195,11 @@ function changeModule(module: TelegramBotButtonModule, preset?: ButtonPreset) {
       form.url = '';
     }
     const nextLabel = module ? buttonModules[module].label : '';
+    const reading = isReadingButton(module);
+    if (!editingButton.value && !placementChosen.value && reading)
+      form.placement = 'keyboard';
     if (
-      (!form.text.trim() && initialParent.value) ||
+      (!form.text.trim() && (initialParent.value || reading)) ||
       form.text === suggestedText.value
     )
       form.text = nextLabel;
@@ -306,6 +317,7 @@ async function restoreBot() {
   modalOpen.value = false;
   sourceDraft.value = undefined;
   checkingKeyboard.value = false;
+  addingReadingKeyboard.value = false;
   actionError.value = '';
   visibilityBot.value = undefined;
   visibilityError.value = '';
@@ -423,6 +435,7 @@ function openCreate(entry?: {
     return;
   actionError.value = '';
   editingButton.value = undefined;
+  placementChosen.value = false;
   selectFormBot(bot);
   Object.assign(form, buttonDefaults);
   slotBlocked.value = !!entry;
@@ -478,6 +491,49 @@ function closeEditor() {
   editingButton.value = draft.button;
   Object.assign(form, draft.form);
   saveError.value = draft.error;
+}
+
+const canAddReadingKeyboard = computed(
+  () =>
+    auth.can('buttons.manage') &&
+    auth.moduleEnabled('reading') &&
+    !!selectedBot.value &&
+    visibilityBot.value?.id === selectedBot.value.value,
+);
+
+async function addReadingKeyboard() {
+  const bot = selectedBot.value?.value;
+  if (
+    !canAddReadingKeyboard.value ||
+    !bot ||
+    buttonsBusy.value ||
+    loading.value ||
+    modalOpen.value
+  )
+    return;
+  const scope = routeRequest;
+  addingReadingKeyboard.value = true;
+  actionError.value = '';
+  try {
+    const result = await addReadingKeyboardApi(bot);
+    if (scope !== routeRequest || !canAddReadingKeyboard.value) return;
+    const { created, existing } = result;
+    if (!Number.isSafeInteger(created) || !Number.isSafeInteger(existing))
+      throw new Error('无效的阅读键盘结果');
+    const hint = visibilityBot.value?.reply_keyboard_visible
+      ? '发送 /start 刷新底部键盘。'
+      : '请先打开「显示底部键盘」。';
+    message.success(`新增 ${created} 个入口，保留已有 ${existing} 个。${hint}`);
+    await loadData();
+  } catch (error) {
+    if (scope === routeRequest && canAddReadingKeyboard.value)
+      actionError.value = botApiErrorMessage(
+        error,
+        '未能确认阅读键盘的保存结果，请先刷新按钮列表核对。',
+      );
+  } finally {
+    if (scope === routeRequest) addingReadingKeyboard.value = false;
+  }
 }
 
 async function openCloneKeyboard() {
@@ -753,6 +809,15 @@ onBeforeUnmount(() => {
           />
         </div>
       </div>
+      <Button
+        v-if="canAddReadingKeyboard"
+        :disabled="buttonsBusy || loading"
+        :loading="addingReadingKeyboard"
+        title="只补齐每日签到、我的积分、积分兑换、阅读订阅，保留已有按钮的名称、位置和启停状态"
+        @click="addReadingKeyboard"
+      >
+        添加阅读键盘
+      </Button>
     </div>
     <Alert
       v-if="botError"
@@ -1008,6 +1073,7 @@ onBeforeUnmount(() => {
             <Select
               v-model:value="form.placement"
               :options="placementOptions"
+              @change="placementChosen = true"
             />
           </FormItem>
           <ButtonTypeSelect

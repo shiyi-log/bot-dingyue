@@ -5,12 +5,13 @@ from unittest.mock import ANY, call, patch
 from uuid import uuid4
 
 from django.contrib.auth import get_user_model
+from django.db import DatabaseError
 from django.test import TestCase, override_settings
 from django.utils import timezone
 from rest_framework.test import APIClient
 
 from botcore.crypto import decrypt_text
-from botcore.lightsail.client import LightsailError
+from botcore.lightsail.client import LightsailError, LightsailOperationFailed
 from botcore.models import LightsailAccount, LightsailOperation, ModuleSwitch, NetworkHeartbeat, NetworkSwitch
 from botcore.network_health import generation
 
@@ -75,6 +76,200 @@ class LightsailAPITests(TestCase):
             **self.scope, "request_id": str(uuid4()), "confirm": True, "name": "new-node",
             "zone": "us-east-1a", "blueprint_id": "os-test", "bundle_id": "nano_3_0", "price": 5, **changes,
         }, format="json")
+
+    def lookup(self, request_id, **changes):
+        return self.client.get(self.url + f"operations/{request_id}/", {**self.scope, **changes})
+
+    def test_only_a_free_name_may_proceed_to_billable_creation(self):
+        self.account()
+        self.aws.require_available_name.side_effect = LightsailError("存在同名实例。", 409)
+        self.assertEqual(self.create().status_code, 409)
+        self.aws.create.assert_not_called()
+        self.assertFalse(LightsailOperation.objects.exists())
+
+    def test_ambiguous_confirmation_and_repeated_scope_parameters_are_rejected(self):
+        self.account()
+        response = self.client.post(
+            self.url + "actions/", '{"confirm":false,"confirm":true}', content_type="application/json",
+        )
+        self.assertEqual(response.status_code, 400)
+        self.assertIn("重复", response.json()["detail"])
+        response = self.client.get(self.url + "instances/", {**self.scope, "region": [REGION, "us-west-2"]})
+        self.assertEqual(response.status_code, 400)
+        self.sdk.assert_not_called()
+
+    def test_changing_account_during_observation_discards_the_response(self):
+        account = self.account()
+        key = str(uuid4())
+        self.action(request_id=key)
+
+        def rotate(*args):
+            LightsailAccount.objects.filter(pk=account["id"]).update(version=2)
+            return {**RESULT, "status": "Succeeded"}
+
+        self.aws.operation.side_effect = rotate
+        self.assertEqual(self.lookup(key).status_code, 409)
+        self.assertEqual(LightsailOperation.objects.get().status, "Started")
+
+    def test_late_write_receipt_during_new_preflight_keeps_its_reservation(self):
+        self.account()
+        original = str(uuid4())
+        self.aws.act.side_effect = LightsailError("模拟超时", 504)
+        self.assertEqual(self.action(request_id=original).status_code, 504)
+        self.assertEqual(self.lookup(original).json()["status"], "Unknown")
+        LightsailOperation.objects.filter(pk=original).update(reserved_until=timezone.now() - timedelta(seconds=1))
+
+        def late_receipt(name):
+            LightsailOperation.objects.filter(pk=original).update(
+                operation_id="late", status="Started", reserved_until=timezone.now() + timedelta(minutes=2),
+            )
+            return INSTANCE
+
+        self.aws.instance.side_effect = late_receipt
+        self.assertEqual(self.action().status_code, 409)
+        self.aws.act.assert_called_once()
+        self.assertEqual(LightsailOperation.objects.get().operation_id, "late")
+
+    def test_create_start_stop_delete_follow_one_original_request_through_completion(self):
+        self.account()
+        for action in ("create", "start", "stop", "delete"):
+            with self.subTest(action=action):
+                name, request_id = f"node-{action}", str(uuid4())
+                self.aws.instance.return_value = {
+                    **INSTANCE, "name": name, "state": "stopped" if action == "start" else "running",
+                }
+                if action == "create":
+                    response = self.create(name=name, request_id=request_id)
+                else:
+                    confirmation = {"confirm_name": name} if action == "delete" else {}
+                    response = self.action(name=name, action=action, request_id=request_id, **confirmation)
+                self.assertEqual(response.status_code, 202)
+                self.assertEqual(response.json(), RESULT)
+                self.aws.operation.return_value = {**RESULT, "status": "Succeeded"}
+                checked = self.lookup(request_id)
+                self.assertEqual(checked.status_code, 200)
+                self.assertIn("no-store", checked["Cache-Control"])
+                status = checked.json()
+                self.assertEqual(status["request_id"], request_id)
+                self.assertEqual(status["action"], action)
+                self.assertEqual(status["name"], name)
+                self.assertEqual(status["status"], "Succeeded")
+                self.assertTrue(status["submitted_at"])
+                self.assertEqual(self.lookup(request_id).json(), status)
+                self.aws.operation.assert_called_once_with("test-operation", action, name)
+                self.aws.operation.reset_mock()
+        self.aws.create.assert_called_once()
+        self.assertEqual(self.aws.act.call_count, 3)
+
+    def test_operation_is_scoped_to_account_version_region_and_module(self):
+        first = self.account()
+        original_url = self.url
+        key = str(uuid4())
+        self.assertEqual(self.action(action="stop", request_id=key).status_code, 202)
+        self.assertEqual(self.lookup(key, region="us-west-2").status_code, 404)
+        self.assertEqual(self.lookup(key, operation_id="untrusted").status_code, 400)
+        self.assertEqual(self.lookup(uuid4()).status_code, 404)
+        self.account(name="second")
+        self.assertEqual(self.lookup(key).status_code, 404)
+        self.url = original_url
+        with override_settings(ENABLE_AWS_LIGHTSAIL_NETWORK=False):
+            self.assertEqual(self.lookup(key).status_code, 503)
+        ModuleSwitch.objects.filter(pk="lightsail").update(enabled=False)
+        self.assertEqual(self.lookup(key).status_code, 403)
+        ModuleSwitch.objects.filter(pk="lightsail").update(enabled=True)
+        LightsailAccount.objects.filter(pk=first["id"]).update(version=2)
+        self.assertEqual(self.lookup(key).status_code, 409)
+        self.assertEqual(self.lookup(key, version=2).status_code, 404)
+        self.client.logout()
+        self.assertEqual(self.lookup(key).status_code, 401)
+        self.aws.operation.assert_not_called()
+
+    def test_recent_operations_omit_old_unscoped_receipts_and_avoid_aws_fanout(self):
+        self.account()
+        LightsailOperation.objects.create(
+            request_id=uuid4(), fingerprint="0" * 64, reserved_until=timezone.now(), operation_id="old",
+        )
+        for i in range(6):
+            self.assertEqual(self.create(name=f"web-{i}").status_code, 202)
+        data = self.client.get(self.url + "instances/", self.scope).json()
+        self.assertEqual([row["name"] for row in data["operations"]], [f"web-{i}" for i in range(5, 0, -1)])
+        self.assertEqual(set(data["operations"][0]), {
+            "action", "name", "request_id", "operation_id", "status", "submitted_at",
+        })
+        self.assertNotIn("operations", self.client.get(
+            self.url + "instances/", {**self.scope, "region": "us-west-2"},
+        ).json())
+        self.aws.operation.assert_not_called()
+
+    def test_late_observation_cannot_overwrite_a_terminal_failure(self):
+        self.account()
+        key = str(uuid4())
+        self.action(request_id=key)
+
+        def late(*_args):
+            self.aws.operation.side_effect = None
+            self.aws.operation.return_value = {**RESULT, "status": "Failed"}
+            self.assertEqual(self.lookup(key).json()["status"], "Failed")
+            return RESULT
+
+        self.aws.operation.side_effect = late
+        self.assertEqual(self.lookup(key).json()["status"], "Failed")
+        self.assertEqual(self.lookup(key).json()["status"], "Failed")
+        self.assertEqual(self.aws.operation.call_count, 2)
+        self.aws.act.assert_called_once()
+
+    def test_receipt_storage_failure_cannot_cause_a_second_cloud_write(self):
+        self.account()
+        key = str(uuid4())
+        with patch("botcore.lightsail.service._save_result", side_effect=DatabaseError("private detail")):
+            result = self.action(request_id=key)
+        self.assertEqual(result.status_code, 503)
+        self.assertNotIn("private detail", result.content.decode())
+        self.assertEqual(self.lookup(key).json()["status"], "Unknown")
+        self.assertEqual(self.action(request_id=key).status_code, 409)
+        self.aws.operation.assert_not_called()
+        self.aws.act.assert_called_once()
+
+    def test_pending_operation_requires_verification_before_reusing_target(self):
+        self.account()
+        key = str(uuid4())
+        self.assertEqual(self.action(request_id=key).status_code, 202)
+        LightsailOperation.objects.filter(pk=key).update(reserved_until=timezone.now() - timedelta(seconds=1))
+        self.aws.operation.return_value = RESULT
+        self.assertEqual(self.action().status_code, 409)
+        self.aws.operation.side_effect = LightsailError("状态查询超时", 504)
+        self.assertEqual(self.action().status_code, 504)
+        self.aws.act.assert_called_once()
+        self.aws.operation.side_effect = None
+        self.aws.operation.return_value = {**RESULT, "status": "Completed"}
+        self.assertEqual(self.lookup(key).json()["status"], "Completed")
+        self.assertEqual(self.action().status_code, 202)
+        self.assertEqual(self.aws.act.call_count, 2)
+
+    def test_new_account_version_cannot_bypass_unfinished_operation(self):
+        account = self.account()
+        request_id = str(uuid4())
+        self.assertEqual(self.action(request_id=request_id).status_code, 202)
+        LightsailOperation.objects.filter(pk=request_id).update(reserved_until=timezone.now() - timedelta(seconds=1))
+        LightsailAccount.objects.filter(pk=account["id"]).update(version=2, name="更新名称")
+        self.scope["version"] = 2
+        self.assertEqual(self.lookup(request_id).status_code, 404)
+        self.aws.operation.return_value = RESULT
+        self.assertEqual(self.action().status_code, 409)
+        self.aws.operation.assert_called_once_with("test-operation", "reboot", INSTANCE["name"])
+        self.aws.act.assert_called_once()
+
+    def test_initial_failure_receipt_stays_failed_on_lookup_and_replay(self):
+        self.account()
+        request_id = str(uuid4())
+        self.aws.create.side_effect = LightsailOperationFailed("failed-create")
+        for _ in range(2):
+            self.assertEqual(self.create(request_id=request_id).status_code, 409)
+        self.aws.create.assert_called_once()
+        record = self.lookup(request_id).json()
+        self.assertEqual(record["operation_id"], "failed-create")
+        self.assertEqual(record["status"], "Failed")
+        self.aws.operation.assert_not_called()
 
     def test_only_staff_superuser_with_csrf_can_operate_even_on_loopback(self):
         self.account()
@@ -329,14 +524,16 @@ class LightsailAPITests(TestCase):
         def interleave(name):
             self.aws.instance.side_effect = None
             self.assertEqual(self.action().status_code, 202)
-            clock.return_value = started + timedelta(seconds=20)
+            clock.return_value = started + timedelta(minutes=3)
             return INSTANCE
 
         self.aws.instance.side_effect = interleave
         with patch("botcore.lightsail.service.timezone.now", return_value=started) as clock:
             self.assertEqual(self.action().status_code, 409)
             self.aws.act.assert_called_once()
+            self.aws.operation.return_value = {**RESULT, "status": "Succeeded"}
             self.assertEqual(self.action().status_code, 202)
+            self.aws.operation.assert_called_once()
 
     def test_actions_target_current_instance_and_replay_only_once(self):
         self.account()

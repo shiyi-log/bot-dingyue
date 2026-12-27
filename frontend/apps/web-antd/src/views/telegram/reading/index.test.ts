@@ -1,0 +1,368 @@
+import { createApp, nextTick, shallowRef } from 'vue';
+import { createMemoryHistory, createRouter } from 'vue-router';
+
+import { message } from 'ant-design-vue';
+import { afterEach, expect, it, vi } from 'vitest';
+
+import { choose, click } from '../commerce/commerce-test-helpers';
+import { pendingResponse } from '../lightsail/pending-response';
+import ReadingPage from './index.vue';
+
+const request = vi.hoisted(() => vi.fn());
+const canEditProducts = shallowRef(true);
+vi.mock('#/api/request', () => ({ requestClient: { instance: { request } } }));
+vi.mock('#/store', () => ({
+  useAuthStore: () => ({
+    can: (permission: string) =>
+      permission !== 'commerce.products.manage' || canEditProducts.value,
+    moduleEnabled: () => true,
+    session: { user: { id: 'operator' } },
+  }),
+}));
+
+function settings(bot: number, paidProduct: null | number = null) {
+  return {
+    bot,
+    card_valid_hours: 48,
+    cumulative_access_limit_minutes: null,
+    daily_reward_limit: 1,
+    paid_product: paidProduct,
+    reward_minutes: bot * 60,
+    rewards_enabled: bot === 2,
+  };
+}
+
+function product(id: number, bot = 1) {
+  return {
+    bot,
+    currency: 'USDT',
+    enabled: true,
+    id,
+    name: `订阅商品${id}`,
+    price: '5.00',
+    service: null,
+    subscription_days: 30,
+  };
+}
+
+function rewards(bot: number) {
+  return {
+    count: 2,
+    results: [false, true].map((present, id) => ({
+      bot,
+      channel_title: `频道-${bot}`,
+      clicker_present: present,
+      id: id + 1,
+      minutes: 60,
+      reward_date: '2026-12-27',
+    })),
+  };
+}
+
+let unmount: () => void;
+
+async function mount(
+  beforeFirstBotRead?: (url: string) => Promise<void>,
+  { bound = false, articles = false } = {},
+) {
+  request.mockImplementation(async ({ data, method, params, url }) => {
+    if (url === '/bots/1/' || url === '/bots/2/') {
+      return { data: { id: Number(url.split('/')[2]), name: '阅读机器人' } };
+    }
+    if (url === '/reading/settings/' && method === 'PATCH') {
+      return { data: { ...settings(data.bot), ...data } };
+    }
+    if (url === '/commerce/products/7/') {
+      await beforeFirstBotRead?.(url);
+      return { data: { ...product(7), enabled: false } };
+    }
+    if (url === '/commerce/products/') {
+      return {
+        data: {
+          count: 5,
+          results: [
+            product(8),
+            { ...product(9), enabled: false },
+            { ...product(10), subscription_days: 0 },
+            { ...product(11), service: 1 },
+            product(12, 2),
+          ],
+        },
+      };
+    }
+    if (url === '/reading/articles/1/' && method === 'PATCH')
+      return { data: { ...data, id: 1 } };
+    if (url === '/reading/points/') return { data: { count: 0, results: [] } };
+    const bot = params.bot;
+    if (bot === 1) await beforeFirstBotRead?.(url);
+    if (url === '/reading/settings/')
+      return { data: settings(bot, bot === 1 && bound ? 7 : null) };
+    if (url === '/reading/rewards/') return { data: rewards(bot) };
+    if (url === '/reading/articles/') {
+      const results = articles
+        ? ['points', 'free', 'paid'].map((tier, i) => ({
+            body: '受限内容',
+            bot,
+            channel: 3,
+            channel_title: '文章频道',
+            enabled: true,
+            id: i + 1,
+            summary: '摘要',
+            tier,
+            title: `文章${i + 1}`,
+          }))
+        : [];
+      return { data: { count: results.length, results } };
+    }
+    throw new Error(`未模拟的请求 ${url}`);
+  });
+  const router = createRouter({
+    history: createMemoryHistory(),
+    routes: [
+      {
+        component: ReadingPage,
+        name: 'TelegramReading',
+        path: '/admin/reading',
+      },
+    ],
+  });
+  await router.push('/admin/reading?bot=1');
+  const host = document.createElement('div');
+  document.body.append(host);
+  const app = createApp(ReadingPage).use(router);
+  app.mount(host);
+  unmount = () => app.unmount();
+  return router;
+}
+
+async function openTab(label: string) {
+  const tab = await vi.waitFor(() => {
+    const match = [
+      ...document.querySelectorAll<HTMLElement>('[role="tab"]'),
+    ].find((node) => node.textContent?.trim().startsWith(label));
+    if (!match) throw new Error(`找不到标签 ${label}`);
+    return match;
+  });
+  tab.click();
+  await nextTick();
+}
+
+const pane = () => document.querySelector('.ant-tabs-tabpane-active');
+const checked = () =>
+  pane()?.querySelector('[role="switch"]')?.getAttribute('aria-checked');
+
+afterEach(() => {
+  unmount?.();
+  message.destroy();
+  document.body.replaceChildren();
+  request.mockReset();
+  canEditProducts.value = true;
+});
+
+it('提示目标会话的奖励重置时间，保存时保留已关闭的开关和卡片时限', async () => {
+  await mount();
+  await openTab('阅读设置');
+  await vi.waitFor(() => expect(checked()).toBe('false'));
+  for (const word of ['查看文章', '北京时间', '04:00', '同一目标']) {
+    expect(document.body.textContent).toContain(word);
+  }
+  await click('保存设置');
+  const writes = request.mock.calls.filter(
+    ([config]) => config.method === 'PATCH',
+  );
+  expect(writes).toHaveLength(1);
+  expect(writes[0]?.[0].data).toEqual({
+    bot: 1,
+    card_valid_hours: 48,
+    cumulative_access_limit_minutes: null,
+    daily_reward_limit: 1,
+    reward_minutes: 60,
+    rewards_enabled: false,
+  });
+});
+
+it('切换机器人后忽略迟到设置和奖励，保留点击记录状态', async () => {
+  const first = pendingResponse();
+  const router = await mount(async () => {
+    await first.promise;
+  });
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({ url: '/reading/rewards/' }),
+    ),
+  );
+  await router.replace('/admin/reading?bot=2');
+  await openTab('阅读设置');
+  await vi.waitFor(() => expect(checked()).toBe('true'));
+  first.resolve(null);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(checked()).toBe('true');
+  await openTab('奖励记录');
+  await vi.waitFor(() => expect(pane()?.textContent).toContain('频道-2'));
+  expect(pane()?.textContent).not.toContain('频道-1');
+  expect(pane()?.querySelector('tr[data-row-key="1"]')?.textContent).toContain(
+    '无记录',
+  );
+  expect(pane()?.querySelector('tr[data-row-key="2"]')?.textContent).toContain(
+    '已记录',
+  );
+});
+
+it('读取失败时不允许把默认设置写回，重试后显示原来的关闭状态', async () => {
+  const read = vi.fn().mockRejectedValueOnce(new Error('读取失败'));
+  await mount(async (url) => {
+    if (url === '/reading/settings/') await read();
+  });
+  await openTab('阅读设置');
+  await vi.waitFor(() => expect(pane()?.textContent).toContain('重新加载'));
+  expect(pane()?.textContent).not.toContain('保存设置');
+  await click('重新加载');
+  await vi.waitFor(() => expect(checked()).toBe('false'));
+  expect(read).toHaveBeenCalledTimes(2);
+});
+
+it('三层独立显示，仅积分文章允许手工授权，编辑时提交所选层级', async () => {
+  await mount(undefined, { articles: true });
+  await vi.waitFor(() => expect(pane()?.textContent).toContain('文章3'));
+  for (const [id, tier] of [
+    [1, '积分订阅'],
+    [2, '免费订阅'],
+    [3, '付费订阅'],
+  ] as const) {
+    const row = pane()?.querySelector(`tr[data-row-key="${id}"]`);
+    expect(row?.textContent).toContain(tier);
+    expect(row?.textContent?.includes('授权')).toBe(id === 1);
+  }
+  await click('编辑');
+  const option = await vi.waitFor(() => {
+    const radio = document.querySelector<HTMLInputElement>(
+      'input[type="radio"][value="paid"]',
+    );
+    if (!radio) throw new Error('未加载付费选项');
+    return radio;
+  });
+  option.click();
+  await nextTick();
+  expect(document.body.textContent).toContain('无法解锁这篇付费文章');
+  await click('保存');
+  await vi.waitFor(() =>
+    expect(request).toHaveBeenCalledWith(
+      expect.objectContaining({
+        data: expect.objectContaining({ bot: 1, channel: 3, tier: 'paid' }),
+        method: 'PATCH',
+        url: '/reading/articles/1/',
+      }),
+    ),
+  );
+});
+
+it('订阅说明与签到规则可见，商品选择限定同机器人、在售、未绑定服务的订阅商品', async () => {
+  await mount();
+  await openTab('阅读设置');
+  await vi.waitFor(() => expect(pane()?.textContent).toContain('/checkin'));
+  for (const copy of [
+    '100 积分',
+    '10 天',
+    '/redeem',
+    '/subscribe',
+    '/points',
+    '1–5',
+    '三种权限独立',
+  ])
+    expect(pane()?.textContent).toContain(copy);
+  await choose('选择付费订阅商品', '订阅商品8 · #8 · 5.00 USDT / 30 天');
+  expect(request).toHaveBeenCalledWith(
+    expect.objectContaining({
+      params: expect.objectContaining({
+        bot: 1,
+        enabled: true,
+        kind: 'subscription',
+        page: 1,
+        page_size: 20,
+      }),
+      url: '/commerce/products/',
+    }),
+  );
+  for (const id of [9, 10, 11, 12])
+    expect(document.body.textContent).not.toContain(`订阅商品${id}`);
+  await click('保存设置');
+  const config = request.mock.calls.find(([c]) => c.method === 'PATCH')?.[0];
+  expect(config.data).toMatchObject({ bot: 1, paid_product: 8 });
+});
+
+it('加载已下架商品并保留其信息，显式解绑时只提交 null', async () => {
+  await mount(undefined, { bound: true });
+  await openTab('阅读设置');
+  await vi.waitFor(() => expect(pane()?.textContent).toContain('已下架'));
+  const clear = pane()?.querySelector('.ant-select-clear');
+  expect(clear).toBeTruthy();
+  clear!.dispatchEvent(new MouseEvent('mousedown', { bubbles: true }));
+  await nextTick();
+  expect(pane()?.textContent).toContain('原商品的有效订阅');
+  await click('保存设置');
+  expect(
+    request.mock.calls.find(([c]) => c.method === 'PATCH')?.[0].data
+      .paid_product,
+  ).toBeNull();
+});
+
+it('无商品管理权限时不读取或覆盖付费商品', async () => {
+  canEditProducts.value = false;
+  await mount(undefined, { bound: true });
+  await openTab('阅读设置');
+  await vi.waitFor(() =>
+    expect(pane()?.textContent).toContain('已绑定商品 #7'),
+  );
+  expect(document.querySelector('[aria-label="选择付费订阅商品"]')).toBeNull();
+  await click('保存设置');
+  expect(
+    request.mock.calls.some(([c]) => c.url.startsWith('/commerce/products/')),
+  ).toBe(false);
+  expect(
+    request.mock.calls.find(([c]) => c.method === 'PATCH')?.[0].data,
+  ).not.toHaveProperty('paid_product');
+});
+
+it('切换机器人时迟到的已绑定商品详情不得覆盖新选择或保存到新机器人', async () => {
+  const pending = pendingResponse();
+  const router = await mount(
+    async (url) => {
+      if (url === '/commerce/products/7/') await pending.promise;
+    },
+    { bound: true },
+  );
+  await openTab('阅读设置');
+  await vi.waitFor(() =>
+    expect(
+      request.mock.calls.some(([c]) => c.url === '/commerce/products/7/'),
+    ).toBe(true),
+  );
+  await router.replace('/admin/reading?bot=2');
+  await vi.waitFor(() => expect(checked()).toBe('true'));
+  pending.resolve(null);
+  await nextTick();
+  expect(pane()?.textContent).not.toContain('订阅商品7');
+  await click('保存设置');
+  const config = request.mock.calls.find(([c]) => c.method === 'PATCH')?.[0];
+  expect(config.data.bot).toBe(2);
+  expect(config.data).not.toHaveProperty('paid_product');
+});
+
+it('仅进入积分流水后查询，使用当前机器人且不带频道过滤', async () => {
+  await mount();
+  await vi.waitFor(() =>
+    expect(
+      request.mock.calls.some(([c]) => c.url === '/reading/articles/'),
+    ).toBe(true),
+  );
+  expect(request.mock.calls.some(([c]) => c.url === '/reading/points/')).toBe(
+    false,
+  );
+  await openTab('积分流水');
+  await vi.waitFor(() => expect(pane()?.textContent).toContain('暂无积分流水'));
+  const calls = request.mock.calls.filter(
+    ([c]) => c.url === '/reading/points/',
+  );
+  expect(calls).toHaveLength(1);
+  expect(calls[0]?.[0].params).toEqual({ bot: 1, page: 1, page_size: 20 });
+});

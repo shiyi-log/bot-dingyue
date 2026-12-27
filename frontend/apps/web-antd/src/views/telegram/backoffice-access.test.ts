@@ -141,7 +141,9 @@ describe('后台 Django 会话', () => {
 
   it('仅有本机开发访问权限时不使用旧 CSRF 注销', async () => {
     fetchSession
-      .mockResolvedValueOnce(Response.json({ ...anonymous, local_access: true }))
+      .mockResolvedValueOnce(
+        Response.json({ ...anonymous, local_access: true }),
+      )
       .mockResolvedValueOnce(
         Response.json({ code: 'module_unavailable' }, { status: 503 }),
       );
@@ -243,6 +245,9 @@ it('订单系统复用原有直达链接，兼容本机查单和旧版员工超�
     expect(menu?.name).toBe('订单系统');
     expect(menu?.children?.map((item) => item.path)).toEqual([
       '/admin/commerce/center',
+      ...(capability === 'commerce.orders.read'
+        ? ['/admin/commerce/cdks']
+        : []),
       '/admin/commerce/orders',
       '/admin/commerce/recharges',
     ]);
@@ -251,6 +256,20 @@ it('订单系统复用原有直达链接，兼容本机查单和旧版员工超�
     'commerce.orders.read',
     'commerce.orders',
   ]);
+});
+
+it('卡密管理与商品、充值管理独立，关闭商城或没有查单权限时隐藏', () => {
+  const router = createRouter({ history: createMemoryHistory(), routes });
+  const path = '/admin/commerce/cdks';
+  const linked = (caps: string[], disabled: string[] = []) =>
+    createAccessMenus(accessRoutes, router, caps, disabled).some((group) =>
+      group.children?.some((item) => item.path === path),
+    );
+  expect(router.resolve(path).name).toBe('CommerceCdks');
+  expect(router.resolve(path).meta.title).toBe('卡密管理');
+  expect(linked(['commerce.orders.read'], ['products', 'recharge'])).toBe(true);
+  expect(linked(['commerce.orders.read'], ['commerce'])).toBe(false);
+  expect(linked(['commerce.recharges'])).toBe(false);
 });
 
 it('订单用户列表保留订单与目录权限，受商城开关控制，忽略旧目录开关', () => {

@@ -13,7 +13,7 @@ from django.utils import timezone
 
 from botcore.bot.bark_menu import BARK_HELP, bark_setup_input_reply, contains_bark_input
 from botcore.bot.button_layout import keyboard_parent
-from botcore.bot.button_presets import MONITOR_SHORTCUTS, PRICE_888_SHORTCUTS, button_enabled
+from botcore.bot.button_presets import MONITOR_SHORTCUTS, PRICE_888_SHORTCUTS, READING_BUTTONS, button_enabled
 from botcore.bot.cdk_input import contains_cdk
 from botcore.bot.id_query import SELECTION_FIELDS, is_id_share, shared_id_reply
 from botcore.bot.recharge_drafts import recharge_drafts
@@ -274,11 +274,12 @@ def private_message_replies(
 ) -> list[Reply] | None:
     """按私聊输入的优先级分派，任务写入与更新回执同事务。"""
     from botcore.bot.button_modules import keyboard_button_replies, match_keyboard_button
+    from botcore.reading import READING_COMMANDS
 
     chat_id = message.private_user_id
     if chat_id is None:
         return None
-    if message.command in {"/notify", "/notifications", "/cdk", "/reminders"}:
+    if message.command in READING_COMMANDS or message.command in {"/notify", "/notifications", "/cdk", "/reminders"}:
         return None
     if contains_cdk(message.message):
         return _reply(chat_id, "请在私聊中直接发送 /cdk 和完整兑换码，请勿转发或附在图片说明中。")
@@ -290,11 +291,17 @@ def private_message_replies(
         return _reply(chat_id, "请本人在私聊中直接发送 /notify 设置通知，勿转发绑定信息。")
     if message.command == "/bark":
         return None
+    shared = is_id_share(message.message)
+    content_type = _content_type(message.message, message.text)
+    button = match_keyboard_button(message, bot) if not shared and content_type == "text" else None
+    if button and button.module in READING_BUTTONS and "reply_to_message" not in message.message:
+        # 本人按下的阅读键不能写入设备密钥、客服回复或其他草稿。显式引用仍走原输入流程。
+        reader = user if receipt_id and is_valid_update_id(telegram_bot_id) else None
+        return keyboard_button_replies(message, bot, telegram_bot_id, button, reader=reader)
     if setup_reply := bark_setup_input_reply(message, bot, telegram_bot_id):
         return [setup_reply]
     if contains_bark_input(message.message):
         return _reply(chat_id, BARK_HELP if module_enabled("bark") else "Bark 通知已停用。")
-    shared = is_id_share(message.message)
     if shared and (not module_enabled("id_query") or (
         any(field in message.message for field in SELECTION_FIELDS) and not module_enabled("buttons")
     )):
@@ -303,7 +310,7 @@ def private_message_replies(
     if receipt_id is None or user is None or not is_valid_update_id(telegram_bot_id):
         if shared:
             return [shared_id_reply(bot, chat_id, message.message)] if bot.enabled else None
-        return keyboard_button_replies(message, bot, telegram_bot_id, match_keyboard_button(message, bot))
+        return keyboard_button_replies(message, bot, telegram_bot_id, button)
 
     raw_text = message.message.get("text")
     text = raw_text.strip() if isinstance(raw_text, str) else ""
@@ -354,7 +361,7 @@ def private_message_replies(
     support = PrivateSupportMessage(
         bot.pk, telegram_bot_id, receipt_id, chat_id,
         source_message_id if is_valid_update_id(source_message_id) else None,
-        _content_type(message.message, text),
+        content_type,
     )
     support_enabled = module_enabled("support")
     admins = support_admin_ids(bot.pk, telegram_bot_id) if support_enabled else ()
@@ -366,7 +373,6 @@ def private_message_replies(
         if drafts.filter(expires_at__gt=timezone.now()).exists():
             return _reply(chat_id, "请直接输入充值金额，或发送 /cancel 取消输入。")
         return [shared_id_reply(bot, chat_id, message.message)]
-    button = match_keyboard_button(message, bot) if support.content_type == "text" else None
     if button and (
         not button_enabled(button.module)
         or (button.module == TelegramBotButton.Module.WELCOME and not button.bot.welcome_enabled)
@@ -375,6 +381,9 @@ def private_message_replies(
         return _reply(chat_id, "此功能已停用。")
     if raw_text == TelegramBotButton.BACK_TEXT and keyboard_parent(bot, chat_id):
         return keyboard_button_replies(message, bot, telegram_bot_id, button)
+    # 当前阅读按键不能被当作充值金额、监听备注或阈值。入口仍复核父菜单和私聊身份。
+    if button and button.module in READING_BUTTONS:
+        return keyboard_button_replies(message, bot, telegram_bot_id, button, reader=user)
     # 当前键盘上的直达键允许切换监听操作，避免将按键文字保存为地址备注。
     if (
         button and (button.module in MONITOR_SHORTCUTS or button.module in PRICE_888_SHORTCUTS)

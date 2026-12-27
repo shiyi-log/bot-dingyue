@@ -1,0 +1,955 @@
+<script setup lang="ts">
+import type { TableColumnsType } from 'ant-design-vue';
+
+import type { TelegramBot } from '#/api/telegram-bots';
+import type { TelegramGroup } from '#/api/telegram-directory';
+import type {
+  TelegramReadingArticle,
+  TelegramReadingArticlePayload,
+  TelegramReadingSettings,
+  TelegramReadingTier,
+} from '#/api/telegram-reading';
+
+import { computed, reactive, shallowRef, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
+
+import {
+  Alert,
+  Button,
+  Card,
+  Form,
+  Input,
+  InputNumber,
+  message,
+  Modal,
+  Radio,
+  Switch,
+  Table,
+  Tabs,
+  Tag,
+} from 'ant-design-vue';
+import dayjs from 'dayjs';
+
+import { botApiErrorMessage } from '#/api/bot-api-error';
+import { getTelegramBotApi, getTelegramBotsApi } from '#/api/telegram-bots';
+import {
+  getTelegramGroupApi,
+  getTelegramGroupsApi,
+} from '#/api/telegram-directory';
+import {
+  createTelegramReadingArticleApi,
+  deleteTelegramReadingArticleApi,
+  getTelegramReadingArticlesApi,
+  getTelegramReadingRewardsApi,
+  getTelegramReadingSettingsApi,
+  grantTelegramReadingArticleApi,
+  publishTelegramReadingArticleApi,
+  updateTelegramReadingArticleApi,
+  updateTelegramReadingSettingsApi,
+} from '#/api/telegram-reading';
+import { useAuthStore } from '#/store';
+
+import ManagementPage from '../components/management-page.vue';
+import EntitySelect from '../entity-select.vue';
+import { useEntityOptions } from '../use-entity-options';
+import PaidProductField from './paid-product-field.vue';
+import PointsLedger from './points-ledger.vue';
+
+const auth = useAuthStore();
+const route = useRoute();
+const router = useRouter();
+
+const allowed = computed(
+  () => auth.can('reading.read') && auth.moduleEnabled('reading'),
+);
+const canManage = computed(
+  () => auth.can('reading.manage') && auth.moduleEnabled('reading'),
+);
+const canBindProduct = computed(
+  () =>
+    canManage.value &&
+    auth.can('commerce.products.manage') &&
+    auth.moduleEnabled('commerce') &&
+    auth.moduleEnabled('products'),
+);
+const activeTab = shallowRef('articles');
+const tiers = {
+  free: {
+    name: '免费订阅',
+    help: '关注来源频道后可读。请先将机器人设为频道管理员，以便核验关注状态。',
+    color: 'green',
+  },
+  points: {
+    name: '积分订阅',
+    help: '100 积分可兑换 10 天，在本机器人所有频道通用。分享奖励和手工授权只在来源频道有效。',
+    color: 'blue',
+  },
+  paid: {
+    name: '付费订阅',
+    help: '购买绑定的商城订阅商品后，可阅读此机器人所有频道的付费文章。',
+    color: 'gold',
+  },
+} satisfies Record<
+  TelegramReadingTier,
+  { color: string; help: string; name: string }
+>;
+
+const bots = reactive(
+  useEntityOptions({
+    find: getTelegramBotApi,
+    label: (bot: TelegramBot) => `${bot.name} · #${bot.id}`,
+    list: getTelegramBotsApi,
+  }),
+);
+const botId = computed(() => bots.selected?.value);
+
+const channels = reactive(
+  useEntityOptions({
+    find: async (id: number) => {
+      const bot = botId.value;
+      if (!bot) return;
+      const group = await getTelegramGroupApi(id, bot);
+      return group.bot === bot && group.group_type === 'channel'
+        ? group
+        : undefined;
+    },
+    label: (group: TelegramGroup) => group.title || String(group.telegram_id),
+    list: async (params) => {
+      const bot = botId.value;
+      if (!bot) return { count: 0, next: null, previous: null, results: [] };
+      const result = await getTelegramGroupsApi({
+        ...params,
+        bot,
+        group_type: 'channel',
+      });
+      return {
+        ...result,
+        results: result.results.filter(
+          (item) => item.bot === bot && item.group_type === 'channel',
+        ),
+      };
+    },
+  }),
+);
+const channelId = computed(() => channels.selected?.value);
+
+const articles = shallowRef<TelegramReadingArticle[]>([]);
+const rewards = shallowRef<
+  Awaited<ReturnType<typeof getTelegramReadingRewardsApi>>['results']
+>([]);
+const articleCount = shallowRef(0);
+const rewardCount = shallowRef(0);
+const loading = shallowRef(false);
+const settingsLoading = shallowRef(false);
+const savingSettings = shallowRef(false);
+const settings = shallowRef<TelegramReadingSettings>();
+const settingsDraft = reactive({
+  card_valid_hours: 48,
+  cumulative_access_limit_minutes: undefined as number | undefined,
+  paid_product: null as null | number,
+  reward_minutes: 360,
+  rewards_enabled: true,
+});
+const bindingChanged = computed(
+  () =>
+    canBindProduct.value &&
+    settingsDraft.paid_product !== (settings.value?.paid_product ?? null),
+);
+watch(canBindProduct, (allowed) => {
+  if (!allowed)
+    settingsDraft.paid_product = settings.value?.paid_product ?? null;
+});
+let request = 0;
+
+const editorOpen = shallowRef(false);
+const editorSaving = shallowRef(false);
+const editingArticle = shallowRef<TelegramReadingArticle>();
+const editorDraft = reactive<TelegramReadingArticlePayload>({
+  body: '',
+  bot: 0,
+  channel: 0,
+  enabled: true,
+  summary: '',
+  tier: 'points',
+  title: '',
+});
+
+const grantOpen = shallowRef(false);
+const grantSaving = shallowRef(false);
+const grantArticle = shallowRef<TelegramReadingArticle>();
+const grantDraft = reactive({ duration_minutes: 60, user: 0 });
+
+const articleColumns: TableColumnsType<TelegramReadingArticle> = [
+  { title: '标题', dataIndex: 'title', key: 'title', width: 240 },
+  {
+    title: '频道',
+    dataIndex: 'channel_title',
+    key: 'channel_title',
+    width: 180,
+  },
+  { title: '阅读权限', dataIndex: 'tier', key: 'tier', width: 112 },
+  { title: '状态', dataIndex: 'enabled', key: 'enabled', width: 100 },
+  {
+    title: '发布状态',
+    dataIndex: 'published_at',
+    key: 'published_at',
+    width: 160,
+  },
+  { title: '更新时间', dataIndex: 'updated_at', key: 'updated_at', width: 160 },
+  { title: '操作', key: 'action', fixed: 'right', width: 270 },
+];
+
+const rewardColumns = [
+  { title: '来源频道', dataIndex: 'channel_title', key: 'channel_title' },
+  {
+    title: '分享者 Telegram ID',
+    dataIndex: 'sharer_telegram_id',
+    key: 'sharer_telegram_id',
+  },
+  { title: '点击者记录', dataIndex: 'clicker_present', key: 'clicker_present' },
+  { title: '奖励时长（分钟）', dataIndex: 'minutes', key: 'minutes' },
+  { title: '奖励归属日', dataIndex: 'reward_date', key: 'reward_date' },
+  { title: '创建时间', dataIndex: 'created_at', key: 'created_at' },
+];
+
+function formatDate(value: null | string) {
+  return value ? dayjs(value).format('YYYY-MM-DD HH:mm:ss') : '未发布';
+}
+
+function formatError(error: unknown, fallback: string) {
+  return botApiErrorMessage(error, fallback);
+}
+
+function articleRecord(record: unknown) {
+  return record as TelegramReadingArticle;
+}
+
+function applySettings(data: TelegramReadingSettings) {
+  settings.value = data;
+  settingsDraft.card_valid_hours = data.card_valid_hours;
+  settingsDraft.cumulative_access_limit_minutes =
+    data.cumulative_access_limit_minutes ?? undefined;
+  settingsDraft.paid_product = data.paid_product ?? null;
+  settingsDraft.reward_minutes = data.reward_minutes;
+  settingsDraft.rewards_enabled = data.rewards_enabled;
+}
+
+async function loadSettings() {
+  const bot = botId.value;
+  if (!bot || !allowed.value || settingsLoading.value) return;
+  const current = request;
+  settingsLoading.value = true;
+  try {
+    const data = await getTelegramReadingSettingsApi(bot);
+    if (current === request && data.bot === bot) applySettings(data);
+  } catch (error) {
+    if (current === request) {
+      message.error(formatError(error, '读取限时阅读设置失败。'));
+    }
+  } finally {
+    if (current === request) settingsLoading.value = false;
+  }
+}
+
+async function loadData() {
+  if (!botId.value || !allowed.value) {
+    articles.value = [];
+    rewards.value = [];
+    return;
+  }
+  const current = request;
+  loading.value = true;
+  try {
+    const [articleResult, rewardResult] = await Promise.all([
+      getTelegramReadingArticlesApi({
+        bot: botId.value,
+        ...(channelId.value ? { channel: channelId.value } : {}),
+        page: 1,
+        page_size: 50,
+      }),
+      getTelegramReadingRewardsApi({
+        bot: botId.value,
+        ...(channelId.value ? { channel: channelId.value } : {}),
+        page: 1,
+        page_size: 50,
+      }),
+    ]);
+    if (current !== request) return;
+    articles.value = articleResult.results;
+    articleCount.value = articleResult.count;
+    rewards.value = rewardResult.results;
+    rewardCount.value = rewardResult.count;
+  } catch (error) {
+    if (current === request) {
+      message.error(formatError(error, '读取限时阅读数据失败。'));
+    }
+  } finally {
+    if (current === request) loading.value = false;
+  }
+}
+
+function resetEditor() {
+  editingArticle.value = undefined;
+  Object.assign(editorDraft, {
+    body: '',
+    bot: botId.value ?? 0,
+    channel: channelId.value ?? 0,
+    enabled: true,
+    summary: '',
+    tier: 'points',
+    title: '',
+  });
+}
+
+function openCreate() {
+  resetEditor();
+  editorOpen.value = true;
+}
+
+function openEdit(article: TelegramReadingArticle) {
+  editingArticle.value = article;
+  Object.assign(editorDraft, {
+    body: article.body,
+    bot: article.bot,
+    channel: article.channel,
+    enabled: article.enabled,
+    summary: article.summary,
+    tier: article.tier ?? 'points',
+    title: article.title,
+  });
+  editorOpen.value = true;
+}
+
+function selectEditorChannel(option: undefined | { value: number }) {
+  editorDraft.channel = option?.value ?? 0;
+}
+
+async function saveArticle() {
+  if (editorSaving.value || !canManage.value || editorDraft.bot !== botId.value)
+    return;
+  if (!editorDraft.bot || !editorDraft.channel || !editorDraft.title.trim()) {
+    message.warning('请先选择机器人和频道，并填写标题。');
+    return;
+  }
+  const current = request;
+  const payload = { ...editorDraft };
+  const editing = editingArticle.value;
+  editorSaving.value = true;
+  try {
+    const saved = editing
+      ? await updateTelegramReadingArticleApi(editing.id, payload)
+      : await createTelegramReadingArticleApi(payload);
+    if (current !== request) return;
+    if (
+      saved?.bot !== payload.bot ||
+      saved.tier !== payload.tier ||
+      (editing && saved.id !== editing.id)
+    ) {
+      message.warning('未能确认文章的阅读权限，请刷新核对后再操作。');
+      return;
+    }
+    message.success(editing ? '文章已更新。' : '文章已创建。');
+    editorOpen.value = false;
+    await loadData();
+  } catch (error) {
+    if (current === request)
+      message.error(formatError(error, '保存文章失败。'));
+  } finally {
+    if (current === request) editorSaving.value = false;
+  }
+}
+
+function confirmPublish(article: TelegramReadingArticle) {
+  Modal.confirm({
+    title: article.published_at ? '重新发布文章摘要？' : '发布文章摘要？',
+    content:
+      'Telegram 频道只会收到标题、摘要和按钮。若网络结果不明确，后台不会自动重复发帖。',
+    okText: '发布',
+    cancelText: '取消',
+    async onOk() {
+      try {
+        await publishTelegramReadingArticleApi(article.id);
+        message.success('文章摘要已发布。');
+        await loadData();
+      } catch (error) {
+        message.error(
+          formatError(error, '发布失败，请核对机器人令牌和频道权限。'),
+        );
+      }
+    },
+  });
+}
+
+function confirmDelete(article: TelegramReadingArticle) {
+  Modal.confirm({
+    title: '删除文章？',
+    content: '删除会使该文章的阅读按钮失效，已发出的频道消息不会自动撤回。',
+    okText: '删除',
+    okType: 'danger',
+    cancelText: '取消',
+    async onOk() {
+      try {
+        await deleteTelegramReadingArticleApi(article.id);
+        message.success('文章已删除。');
+        await loadData();
+      } catch (error) {
+        message.error(formatError(error, '删除文章失败。'));
+      }
+    },
+  });
+}
+
+function openGrant(article: TelegramReadingArticle) {
+  if (
+    !canManage.value ||
+    article.bot !== botId.value ||
+    (article.tier ?? 'points') !== 'points'
+  )
+    return;
+  grantArticle.value = article;
+  grantDraft.user = 0;
+  grantDraft.duration_minutes = settings.value?.reward_minutes ?? 60;
+  grantOpen.value = true;
+}
+
+async function grantAccess() {
+  if (
+    !canManage.value ||
+    grantSaving.value ||
+    grantArticle.value?.bot !== botId.value
+  )
+    return;
+  if (
+    !grantArticle.value ||
+    !grantDraft.user ||
+    grantDraft.duration_minutes < 1
+  ) {
+    message.warning('请输入有效的内部用户 ID 和时长。');
+    return;
+  }
+  const current = request;
+  grantSaving.value = true;
+  try {
+    await grantTelegramReadingArticleApi(grantArticle.value.id, {
+      duration_minutes: grantDraft.duration_minutes,
+      user: grantDraft.user,
+    });
+    if (current !== request) return;
+    message.success('本频道的积分阅读权限已授予。');
+    grantOpen.value = false;
+  } catch (error) {
+    if (current === request)
+      message.error(formatError(error, '授予阅读权限失败。'));
+  } finally {
+    if (current === request) grantSaving.value = false;
+  }
+}
+
+async function saveSettings() {
+  const bot = botId.value;
+  if (
+    !bot ||
+    !canManage.value ||
+    settings.value?.bot !== bot ||
+    savingSettings.value
+  )
+    return;
+  const current = request;
+  const changed = bindingChanged.value;
+  const paidProduct = settingsDraft.paid_product;
+  savingSettings.value = true;
+  try {
+    const data = await updateTelegramReadingSettingsApi({
+      bot,
+      card_valid_hours: settingsDraft.card_valid_hours,
+      cumulative_access_limit_minutes:
+        settingsDraft.cumulative_access_limit_minutes ?? null,
+      daily_reward_limit: 1,
+      ...(changed ? { paid_product: paidProduct } : {}),
+      reward_minutes: settingsDraft.reward_minutes,
+      rewards_enabled: settingsDraft.rewards_enabled,
+    });
+    if (current !== request || data.bot !== bot) return;
+    if (changed && data.paid_product !== paidProduct) {
+      message.warning('未能确认付费商品绑定，请重新读取设置后核对。');
+      settings.value = undefined;
+      return;
+    }
+    applySettings(data);
+    message.success('限时阅读设置已保存。');
+  } catch (error) {
+    if (current === request)
+      message.error(formatError(error, '保存设置失败。'));
+  } finally {
+    if (current === request) savingSettings.value = false;
+  }
+}
+
+function selectBot(option: undefined | { value: number }) {
+  if (!option) return;
+  router.replace({
+    name: 'TelegramReading',
+    query: { bot: String(option.value) },
+  });
+}
+
+function selectChannel(option: undefined | { value: number }) {
+  router.replace({
+    name: 'TelegramReading',
+    query: {
+      bot: botId.value ? String(botId.value) : undefined,
+      channel: option ? String(option.value) : undefined,
+    },
+  });
+}
+
+async function restore() {
+  const current = ++request;
+  articles.value = [];
+  rewards.value = [];
+  articleCount.value = 0;
+  rewardCount.value = 0;
+  loading.value = false;
+  settingsLoading.value = false;
+  savingSettings.value = false;
+  settings.value = undefined;
+  editorOpen.value = false;
+  editorSaving.value = false;
+  grantOpen.value = false;
+  grantSaving.value = false;
+  bots.reset();
+  channels.reset();
+  if (!allowed.value || route.name !== 'TelegramReading') return;
+  await bots.resolve(route.query.bot);
+  if (current !== request || !botId.value) return;
+  await channels.resolve(route.query.channel);
+  if (current !== request) return;
+  await Promise.all([loadSettings(), loadData()]);
+}
+
+watch(
+  [
+    allowed,
+    () => auth.session?.user?.id,
+    () => route.name,
+    () => route.query.bot,
+    () => route.query.channel,
+  ],
+  restore,
+  { immediate: true },
+);
+</script>
+
+<template>
+  <ManagementPage
+    title="Telegram 限时阅读"
+    description="频道只展示摘要。文章按免费、积分、付费三种订阅独立授权，读者点击「查看文章」后在私聊中接收全文。"
+  >
+    <Alert
+      v-if="!allowed"
+      type="warning"
+      show-icon
+      message="当前账号无 reading.read 权限或 reading 模块已关闭。"
+    />
+    <template v-else>
+      <Card class="mb-4">
+        <div class="management-toolbar-actions">
+          <span class="font-medium">机器人</span>
+          <EntitySelect
+            class="entity-select"
+            :value="botId"
+            :options="bots.options"
+            :loading="bots.selectionLoading || bots.listLoading"
+            :has-more="bots.hasMore"
+            placeholder="选择机器人"
+            @select="selectBot"
+            @search="bots.search"
+            @load-more="bots.loadMore"
+          />
+          <template v-if="activeTab === 'articles' || activeTab === 'rewards'">
+            <span class="font-medium">来源频道</span>
+            <EntitySelect
+              class="entity-select"
+              :value="channelId"
+              :options="channels.options"
+              :loading="channels.selectionLoading || channels.listLoading"
+              :has-more="channels.hasMore"
+              :disabled="!botId"
+              allow-clear
+              placeholder="全部频道"
+              @select="selectChannel"
+              @search="channels.search"
+              @load-more="channels.loadMore"
+            />
+          </template>
+          <Button v-if="canManage && botId" type="primary" @click="openCreate">
+            新建文章
+          </Button>
+        </div>
+        <p v-if="!botId" class="mt-4 text-sm text-muted-foreground">
+          选择机器人后即可管理文章、设置付费商品和查看积分流水。
+        </p>
+      </Card>
+
+      <template v-if="botId">
+        <Tabs v-model:active-key="activeTab">
+          <Tabs.TabPane key="articles" tab="文章管理">
+            <Card :loading="loading">
+              <Table
+                :columns="articleColumns"
+                :data-source="articles"
+                :pagination="{
+                  total: articleCount,
+                  pageSize: 50,
+                  hideOnSinglePage: true,
+                }"
+                :row-key="(record) => record.id"
+                :scroll="{ x: 1222 }"
+              >
+                <template #bodyCell="{ column, record }">
+                  <template v-if="column.key === 'tier'">
+                    <Tag
+                      :color="
+                        tiers[articleRecord(record).tier ?? 'points']?.color
+                      "
+                    >
+                      {{
+                        tiers[articleRecord(record).tier ?? 'points']?.name ??
+                        '未知'
+                      }}
+                    </Tag>
+                  </template>
+                  <template v-else-if="column.key === 'enabled'">
+                    <Tag :color="record.enabled ? 'success' : 'default'">
+                      {{ record.enabled ? '启用' : '停用' }}
+                    </Tag>
+                  </template>
+                  <template v-else-if="column.key === 'published_at'">
+                    {{ formatDate(record.published_at) }}
+                  </template>
+                  <template v-else-if="column.key === 'updated_at'">
+                    {{ formatDate(record.updated_at) }}
+                  </template>
+                  <template v-else-if="column.key === 'action'">
+                    <Button
+                      size="small"
+                      type="link"
+                      :disabled="!canManage"
+                      @click="openEdit(articleRecord(record))"
+                    >
+                      编辑
+                    </Button>
+                    <Button
+                      size="small"
+                      type="link"
+                      :disabled="!canManage"
+                      @click="confirmPublish(articleRecord(record))"
+                    >
+                      发布摘要
+                    </Button>
+                    <Button
+                      v-if="(record.tier ?? 'points') === 'points'"
+                      size="small"
+                      type="link"
+                      :disabled="!canManage"
+                      @click="openGrant(articleRecord(record))"
+                    >
+                      授权
+                    </Button>
+                    <Button
+                      size="small"
+                      danger
+                      type="link"
+                      :disabled="!canManage"
+                      @click="confirmDelete(articleRecord(record))"
+                    >
+                      删除
+                    </Button>
+                  </template>
+                </template>
+              </Table>
+            </Card>
+          </Tabs.TabPane>
+
+          <Tabs.TabPane key="settings" tab="阅读设置">
+            <Card :loading="settingsLoading">
+              <Form v-if="settings" layout="vertical" class="settings-form">
+                <h3>订阅与签到</h3>
+                <p class="form-help">
+                  三种权限独立，开通付费订阅不会同时获得免费或积分阅读权限。用户在私聊发送
+                  <code>/subscribe</code> 可查看订阅。
+                </p>
+                <dl class="tiers">
+                  <template v-for="(tier, key) in tiers" :key="key">
+                    <dt>
+                      <Tag :color="tier.color">{{ tier.name }}</Tag>
+                    </dt>
+                    <dd>{{ tier.help }}</dd>
+                  </template>
+                </dl>
+                <p class="mb-4">
+                  私聊发送「签到」或
+                  <code>/checkin</code> 每天可签到一次，随机获得 1–5
+                  积分。北京时间 04:00 重置。发送
+                  <code>/points</code> 查询积分，发送
+                  <code>/redeem</code> 后点击确认即可兑换。
+                </p>
+                <Form.Item label="付费订阅商品">
+                  <PaidProductField
+                    v-if="canBindProduct"
+                    v-model="settingsDraft.paid_product"
+                    :bot-id="botId"
+                    :disabled="savingSettings"
+                  />
+                  <p v-else>
+                    {{
+                      settings.paid_product
+                        ? `已绑定商品 #${settings.paid_product}`
+                        : '未绑定'
+                    }}。更改绑定需要启用商品管理并拥有商品管理权限。
+                  </p>
+                  <p class="form-help">
+                    在「商品管理」设置价格与天数，选择本机器人已上架、未关联其他服务的订阅商品。商品下架后，已有订阅在到期前仍可使用。
+                  </p>
+                  <p class="form-help">
+                    在「按钮设置」启用「商城」及其「商品列表」入口，用户才能通过
+                    <code>/subscribe</code> 查看套餐并确认购买。
+                  </p>
+                  <Alert
+                    v-if="bindingChanged && settings.paid_product"
+                    class="mt-2"
+                    type="warning"
+                    show-icon
+                    message="保存后，原商品的有效订阅将无法再解锁付费文章。请先核对现有订阅。"
+                  />
+                </Form.Item>
+                <h3>积分层分享奖励</h3>
+                <Form.Item label="启用分享奖励">
+                  <Switch
+                    v-model:checked="settingsDraft.rewards_enabled"
+                    aria-label="启用分享奖励"
+                    :disabled="!canManage || savingSettings"
+                  />
+                  <p class="form-help">
+                    用户将卡片分享到群组、超级群组或频道后，可以在目标会话自己点击「查看文章」领取来源频道的积分层阅读时长。其他人点击也可完成核验。原生转发不计奖励，关闭后已有权限仍然有效。
+                  </p>
+                </Form.Item>
+                <Form.Item label="每次奖励时长（分钟）">
+                  <InputNumber
+                    v-model:value="settingsDraft.reward_minutes"
+                    :min="1"
+                    :disabled="!canManage || savingSettings"
+                  />
+                </Form.Item>
+                <Form.Item label="分享卡片有效小时数">
+                  <InputNumber
+                    v-model:value="settingsDraft.card_valid_hours"
+                    :min="1"
+                    :disabled="!canManage || savingSettings"
+                  />
+                  <p class="form-help">
+                    卡片须在有效期内点击核验。每张卡片只能获奖一次，跨日再点也不加时。
+                  </p>
+                </Form.Item>
+                <Form.Item label="每日奖励次数">
+                  <InputNumber :value="1" disabled />
+                  <p class="form-help">
+                    每台机器人单独计算。同一分享者向同一目标群组或频道每天只可获奖一次。不同目标分别计奖，不同用户互不占用名额。
+                    按分享成功时间确定奖励归属日，每天北京时间 04:00 重置。例如
+                    03:59 分享、04:01 点击，奖励仍计入前一天。
+                  </p>
+                </Form.Item>
+                <Form.Item label="累计阅读时长上限（分钟）">
+                  <InputNumber
+                    v-model:value="
+                      settingsDraft.cumulative_access_limit_minutes
+                    "
+                    :min="1"
+                    :disabled="!canManage || savingSettings"
+                    placeholder="留空表示不限制"
+                  />
+                </Form.Item>
+                <Button
+                  v-if="canManage"
+                  type="primary"
+                  :loading="savingSettings"
+                  @click="saveSettings"
+                >
+                  保存设置
+                </Button>
+              </Form>
+              <Alert
+                v-else-if="!settingsLoading"
+                type="error"
+                message="未能读取该机器人的阅读设置。"
+                show-icon
+              >
+                <template #action>
+                  <Button size="small" @click="loadSettings">重新加载</Button>
+                </template>
+              </Alert>
+            </Card>
+          </Tabs.TabPane>
+
+          <Tabs.TabPane key="points" tab="积分流水">
+            <PointsLedger v-if="activeTab === 'points'" :bot-id="botId" />
+          </Tabs.TabPane>
+
+          <Tabs.TabPane key="rewards" :tab="`奖励记录（${rewardCount}）`">
+            <Card :loading="loading">
+              <Table
+                :columns="rewardColumns"
+                :data-source="rewards"
+                :pagination="{
+                  total: rewardCount,
+                  pageSize: 50,
+                  hideOnSinglePage: true,
+                }"
+                :row-key="(record) => record.id"
+                :scroll="{ x: 950 }"
+              >
+                <template #bodyCell="{ column, record }">
+                  <template v-if="column.key === 'clicker_present'">
+                    {{ record.clicker_present ? '已记录' : '无记录' }}
+                  </template>
+                  <template v-else-if="column.key === 'created_at'">
+                    {{ formatDate(record.created_at) }}
+                  </template>
+                </template>
+              </Table>
+            </Card>
+          </Tabs.TabPane>
+        </Tabs>
+      </template>
+    </template>
+  </ManagementPage>
+
+  <Modal
+    v-model:open="editorOpen"
+    :title="editingArticle ? '编辑文章' : '新建文章'"
+    ok-text="保存"
+    cancel-text="取消"
+    :confirm-loading="editorSaving"
+    :mask-closable="false"
+    :closable="!editorSaving"
+    :keyboard="!editorSaving"
+    :cancel-button-props="{ disabled: editorSaving }"
+    @ok="saveArticle"
+  >
+    <Form layout="vertical" :disabled="editorSaving">
+      <Form.Item label="来源频道" required>
+        <EntitySelect
+          class="w-full"
+          :value="editorDraft.channel || undefined"
+          :options="channels.options"
+          :loading="channels.selectionLoading || channels.listLoading"
+          :has-more="channels.hasMore"
+          placeholder="选择频道"
+          @select="selectEditorChannel"
+          @search="channels.search"
+          @load-more="channels.loadMore"
+        />
+      </Form.Item>
+      <Form.Item label="阅读权限" required>
+        <Radio.Group v-model:value="editorDraft.tier" aria-label="阅读权限">
+          <Radio v-for="(tier, key) in tiers" :key="key" :value="key">
+            {{ tier.name }}
+          </Radio>
+        </Radio.Group>
+        <p class="form-help">{{ tiers[editorDraft.tier].help }}</p>
+        <Alert
+          v-if="
+            editorDraft.tier === 'paid' && settings && !settings.paid_product
+          "
+          class="mt-2"
+          type="warning"
+          show-icon
+          message="请在「阅读设置」绑定订阅商品，否则用户无法解锁这篇付费文章。"
+        />
+      </Form.Item>
+      <Form.Item label="标题" required>
+        <Input v-model:value="editorDraft.title" :maxlength="255" />
+      </Form.Item>
+      <Form.Item label="公开摘要" required>
+        <Input.TextArea
+          v-model:value="editorDraft.summary"
+          :maxlength="4096"
+          :auto-size="{ minRows: 3, maxRows: 8 }"
+        />
+      </Form.Item>
+      <Form.Item label="受限全文" required>
+        <Input.TextArea
+          v-model:value="editorDraft.body"
+          :maxlength="4096"
+          :auto-size="{ minRows: 6, maxRows: 14 }"
+        />
+      </Form.Item>
+      <Form.Item label="启用文章">
+        <Switch v-model:checked="editorDraft.enabled" />
+      </Form.Item>
+    </Form>
+  </Modal>
+
+  <Modal
+    v-model:open="grantOpen"
+    title="授予本频道积分阅读权限"
+    ok-text="授予"
+    cancel-text="取消"
+    :confirm-loading="grantSaving"
+    @ok="grantAccess"
+  >
+    <p class="mb-4 text-sm text-muted-foreground">
+      文章属于
+      {{
+        grantArticle?.channel_title || '所选频道'
+      }}，本次授权只适用于该频道的积分文章，不增加用户积分。
+    </p>
+    <Form layout="vertical">
+      <Form.Item label="后台 Telegram 用户记录 ID" required>
+        <InputNumber v-model:value="grantDraft.user" :min="1" class="w-full" />
+      </Form.Item>
+      <Form.Item label="增加分钟数" required>
+        <InputNumber
+          v-model:value="grantDraft.duration_minutes"
+          :min="1"
+          :max="525600"
+          class="w-full"
+        />
+      </Form.Item>
+    </Form>
+  </Modal>
+</template>
+
+<style scoped>
+.entity-select {
+  width: min(100%, 22rem);
+}
+
+.settings-form {
+  max-width: 48rem;
+}
+
+.settings-form h3 {
+  margin-bottom: 12px;
+  font-size: 1rem;
+  font-weight: 600;
+}
+
+.tiers {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 10px 8px;
+  align-items: baseline;
+  margin-block: 16px;
+}
+
+.tiers dd {
+  margin: 0;
+}
+
+.form-help {
+  margin: 0.5rem 0 0;
+  color: var(--bot-muted);
+  font-size: 0.8125rem;
+}
+</style>

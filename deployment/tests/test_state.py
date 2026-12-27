@@ -8,6 +8,8 @@ from unittest.mock import patch
 
 from bot_deploy.state import State, StateError
 
+from . import mark_installed
+
 
 class StateTests(unittest.TestCase):
     def setUp(self):
@@ -17,7 +19,17 @@ class StateTests(unittest.TestCase):
         self.state = State(self.root)
         self.state.initialize()
         for version in ("0.8.0", "0.8.1", "0.8.2"):
-            (self.state.releases / version).mkdir()
+            mark_installed(self.state.releases / version)
+
+    def test_rejects_current_release_from_another_project_even_at_same_version(self):
+        self.state.activate("0.8.1")
+        marker = self.state.releases / "0.8.1/.installed.json"
+        original = json.loads(marker.read_text())
+        original.pop("project")
+        for identity in (original, {**original, "project": "bot"}):
+            marker.write_text(json.dumps(identity))
+            with self.assertRaisesRegex(StateError, "当前项目"):
+                self.state.current_version()
 
     def test_activate_persists_a_relative_pointer(self):
         self.assertIsNone(self.state.current_version())

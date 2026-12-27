@@ -1,0 +1,201 @@
+"""用独立连接并发处理分享和阅读，外发仅进入假传输。"""
+
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, date, datetime, timedelta
+from threading import Barrier, Event
+from unittest.mock import patch
+
+from django.db import connections
+from django.test import TransactionTestCase
+
+from botcore.bot.updates import TelegramReplyInProgress, handle_update
+from botcore.models import (
+    ModuleSwitch,
+    TelegramBot,
+    TelegramBotGroup,
+    TelegramGroup,
+    TelegramReadingAccess,
+    TelegramReadingArticle,
+    TelegramReadingReward,
+    TelegramReadingSettings,
+    TelegramReadingShareCard,
+)
+from botcore.tests.test_reading import ReadingTransport
+
+
+class ReadingConcurrencyTests(TransactionTestCase):
+    def setUp(self):
+        ModuleSwitch.objects.create(key="reading", enabled=True)
+        self.bot = TelegramBot.objects.create(
+            name="并发阅读", telegram_id=ReadingTransport.telegram_bot_id, enabled=True,
+        )
+        self.channel = self._channel(-1007001)
+        self.article = self._article(self.channel)
+        TelegramReadingSettings.objects.create(bot=self.bot, rewards_enabled=True, reward_minutes=60)
+        # 东八区 6 月 2 日 03:59:59，仍属于 6 月 1 日业务日。
+        self.start = datetime(2026, 6, 1, 19, 59, 59, tzinfo=UTC)
+        self.clock = self.enterContext(patch("django.utils.timezone.now", return_value=self.start))
+
+    def _channel(self, channel_id):
+        channel = TelegramGroup.objects.create(telegram_id=channel_id, group_type="channel")
+        TelegramBotGroup.objects.create(bot=self.bot, group=channel, group_type="channel")
+        return channel
+
+    def _article(self, channel):
+        return TelegramReadingArticle.objects.create(
+            bot=self.bot, channel=channel, title="文章", summary="公开摘要", body="仅授权读者可见",
+        )
+
+    def _share(self, update_id=1, card="first", article=None, sharer=101):
+        return {"update_id": update_id, "chosen_inline_result": {
+            "result_id": f"article:{(article or self.article).pk}:group", "inline_message_id": card,
+            "from": {"id": sharer},
+        }}
+
+    def _click(self, update_id, user=101, card="first", target="group-a", article=None):
+        return {"update_id": update_id, "callback_query": {
+            "id": f"click-{update_id}", "from": {"id": user}, "inline_message_id": card,
+            "chat_instance": target, "data": f"lr:{(article or self.article).pk}",
+        }}
+
+    def _assert_grants(self, *grants):
+        rewards = TelegramReadingReward.objects.values_list("sharer__telegram_id", "target_chat_instance")
+        self.assertCountEqual(rewards, grants)
+        for receipt in self.bot.update_receipts.all():
+            self.assertEqual(receipt.pending_replies, [])
+            self.assertIsNone(receipt.send_lease_id)
+
+    def _expiry(self, sharer=101):
+        return TelegramReadingAccess.objects.get(bot=self.bot, user__telegram_id=sharer).expires_at
+
+    def _submit(self, update, bot):
+        transport = ReadingTransport()
+        result = handle_update(update, transport, bot)
+        if "chosen_inline_result" in update:
+            self.assertEqual(result.replies_sent, 0)
+            self.assertFalse(transport.messages)
+            return
+        self.assertEqual(result.replies_sent, 1)
+        self.assertEqual([m[0] for m in transport.messages], [update["callback_query"]["from"]["id"]])
+        return transport.messages[0][1]
+
+    def _race(self, first, second):
+        ready = Barrier(2, timeout=10)
+
+        def submit(update):
+            try:
+                bot = TelegramBot.objects.get(pk=self.bot.pk)
+                ready.wait()
+                return self._submit(update, bot)
+            finally:
+                connections.close_all()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            return list(pool.map(submit, [first, second]))
+
+    def test_chosen_replay_with_same_or_distinct_update_id_only_records_one_card(self):
+        self._race(self._share(), self._share())
+        self.assertEqual(self.bot.update_receipts.count(), 1)
+        self.clock.return_value += timedelta(seconds=1)
+        self._race(self._share(2), self._share(3))
+        self.assertEqual(self.bot.update_receipts.count(), 3)
+        self.assertEqual(TelegramReadingShareCard.objects.get().selected_at, self.start)
+        self.assertFalse(TelegramReadingAccess.objects.exists())
+        self._assert_grants()
+
+    def test_sharer_and_other_reader_get_separate_private_replies_on_same_card(self):
+        self._submit(self._share(), self.bot)
+        sharer, other = self._race(self._click(10), self._click(11, 202))
+        self.assertIn(self.article.body, sharer)
+        self.assertIn(self.article.summary, other)
+        self.assertNotIn(self.article.body, other)
+        self._assert_grants((101, "group-a"))
+        self.assertEqual(self._expiry(), self.start + timedelta(hours=1))
+        self.assertEqual(TelegramReadingAccess.objects.count(), 1)
+
+    def test_different_source_channels_share_one_target_limit(self):
+        second = self._article(self._channel(-1007002))
+        self._submit(self._share(), self.bot)
+        self._submit(self._share(2, "second", second), self.bot)
+        replies = self._race(self._click(10), self._click(11, card="second", article=second))
+        self._assert_grants((101, "group-a"))
+        winner = TelegramReadingReward.objects.get().channel_id
+        self.assertEqual(TelegramReadingAccess.objects.get().channel_id, winner)
+        for text, channel_id in zip(replies, (self.channel.pk, second.channel_id), strict=True):
+            self.assertEqual(self.article.body in text, channel_id == winner)
+
+    def test_same_target_rewards_each_sharer_independently(self):
+        self._submit(self._share(), self.bot)
+        self._submit(self._share(2, "second", sharer=202), self.bot)
+        replies = self._race(self._click(10), self._click(11, 202, "second"))
+        for text in replies:
+            self.assertIn(self.article.body, text)
+        self._assert_grants((101, "group-a"), (202, "group-a"))
+        for sharer in (101, 202):
+            self.assertEqual(self._expiry(sharer), self.start + timedelta(hours=1))
+
+    def test_distinct_targets_stack_access_even_when_others_click_first(self):
+        self._submit(self._share(), self.bot)
+        self._submit(self._share(2, "second"), self.bot)
+        replies = self._race(self._click(10, 202), self._click(11, 303, "second", "group-b"))
+        for text in replies:
+            self.assertIn(self.article.summary, text)
+            self.assertNotIn(self.article.body, text)
+        self._assert_grants((101, "group-a"), (101, "group-b"))
+        self.assertEqual(self._expiry(), self.start + timedelta(hours=2))
+        self.assertEqual(TelegramReadingAccess.objects.count(), 1)
+
+    def test_four_am_boundary_uses_original_selection_time_and_preserves_first_click(self):
+        self._submit(self._share(), self.bot)
+        self._submit(self._share(2, "late-click"), self.bot)
+        self._submit(self._click(10, 202), self.bot)
+        self.clock.return_value += timedelta(seconds=1)
+        self._race(self._click(11), self._click(12, 303, "late-click"))
+        self._assert_grants((101, "group-a"))
+        first = TelegramReadingShareCard.objects.get(inline_message_id="first")
+        self.assertEqual(first.clicker.telegram_id, 202)
+        self.assertEqual(first.clicked_at, self.start)
+        self.assertEqual(first.rewarded_at, self.start)
+        self.assertEqual(first.reward_failure, "")
+        self._submit(self._share(3, "new-day"), self.bot)
+        self._race(self._click(13), self._click(14, card="new-day"))
+        self._assert_grants((101, "group-a"), (101, "group-a"))
+        rewards = TelegramReadingReward.objects.values_list("card__inline_message_id", "reward_date")
+        self.assertCountEqual(rewards, [("first", date(2026, 6, 1)), ("new-day", date(2026, 6, 2))])
+        self.assertEqual(self._expiry(), self.start + timedelta(hours=2))
+
+    def test_replay_while_first_send_is_in_flight_cannot_send_again(self):
+        handle_update(self._share(), ReadingTransport(), self.bot)
+        sending, release = Event(), Event()
+        click = self._click(101)
+        first, replay = ReadingTransport(), ReadingTransport()
+        send = first.send_message
+
+        def blocked_send(*args, **kwargs):
+            sending.set()
+            self.assertTrue(release.wait(timeout=10))
+            send(*args, **kwargs)
+
+        def deliver():
+            try:
+                return handle_update(click, first, TelegramBot.objects.get(pk=self.bot.pk))
+            finally:
+                connections.close_all()
+
+        first.send_message = blocked_send
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            submitted = pool.submit(deliver)
+            try:
+                self.assertTrue(sending.wait(timeout=10))
+                try:
+                    self.assertEqual(handle_update(click, replay, self.bot).replies_sent, 0)
+                except TelegramReplyInProgress:
+                    pass
+            finally:
+                release.set()
+            self.assertEqual(submitted.result().replies_sent, 1)
+        self.assertEqual(handle_update(click, replay, self.bot).replies_sent, 0)
+        self.assertEqual(replay.messages, [])
+        self.assertEqual([m[0] for m in first.messages], [101])
+        self.assertIn(self.article.body, first.messages[0][1])
+        self._assert_grants((101, "group-a"))

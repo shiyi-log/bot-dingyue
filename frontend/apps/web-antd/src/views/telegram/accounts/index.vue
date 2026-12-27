@@ -294,9 +294,9 @@ onMounted(loadAccounts);
         :type="network && !network.credentials_configured ? 'warning' : 'info'"
       >
         <template #description>
-          如需接收个人 Bark 私聊提醒或采集 TRONSentinel 消息，请在
-          <NetworkSettingsLink />
-          开启个人账号后台网络，再分别完成授权或选择采集账号。
+          如需接收个人 Bark 私聊提醒或采集 TRONSentinel
+          消息，请先确认个人账号后台联网配置，再分别完成授权或选择采集账号。监听和采集状态请查看
+          <NetworkSettingsLink />。
         </template>
         <template v-if="auth.can('settings.manage')" #action>
           <RouterLink class="account-settings-link" to="/admin/settings">

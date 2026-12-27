@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import logging
 import os
 import re
@@ -32,19 +31,11 @@ def _previous_dist(root: Path, version: str) -> Path | None:
         return None
     folder = root.resolve() / "releases" / version
     dist = folder / "frontend-dist"
-    marker = folder / ".installed.json"
     try:
-        if not dist.is_dir() or dist.resolve() != dist or not stat.S_ISREG(marker.lstat().st_mode):
+        if not dist.is_dir() or dist.resolve() != dist:
             return None
-        installed = releases.Release(**json.loads(marker.read_bytes()))
-        if (
-            installed.version != version
-            or not releases.REVISION.fullmatch(installed.revision)
-            or not releases.SHA256.fullmatch(installed.manifest_sha256)
-        ):
-            return None
-        releases._release_repository(version, installed.manifest_sha256)
-    except (OSError, TypeError, ValueError, RecursionError, releases.ReleaseError):
+        releases.installed_release(folder)
+    except (OSError, releases.ReleaseError):
         return None
     return dist
 

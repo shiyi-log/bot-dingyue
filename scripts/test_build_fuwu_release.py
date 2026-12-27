@@ -1,4 +1,4 @@
-"""Verify the Bot Fuwu artifacts using an isolated Git repository."""
+"""在独立 Git 仓库验证 bot-dingyue 的发行制品。"""
 
 import hashlib
 import json
@@ -13,8 +13,8 @@ import unittest
 from scripts import build_fuwu_release as builder
 
 
-VERSION = "0.7.1"
-ASSET = f"bot-python-{VERSION}.tar.gz"
+VERSION = "0.0.1"
+ASSET = f"bot-dingyue-python-{VERSION}.tar.gz"
 MONITOR_BUTTON_FILES = (
     "botcore/migrations/0041_monitor_button_shortcuts.py",
     "botcore/migrations/0042_price_888_watch.py",
@@ -98,12 +98,12 @@ class BuildFuwuReleaseTests(unittest.TestCase):
         self.assertEqual({path.name for path in output.iterdir()}, {ASSET, "SHA256SUMS", "manifest.json"})
         self.assertEqual(json.loads((output / "manifest.json").read_bytes()), manifest)
         self.assertEqual(manifest["schemaVersion"], 1)
-        self.assertEqual(manifest["project"], "bot")
-        self.assertEqual(manifest["repository"], "shiyi-work/bot")
+        self.assertEqual(manifest["project"], "bot-dingyue")
+        self.assertEqual(manifest["repository"], "shiyi-work/bot-dingyue")
         self.assertEqual(manifest["version"], VERSION)
         self.assertEqual(manifest["tag"], f"v{VERSION}")
         self.assertEqual(manifest["revision"], self.revision)
-        self.assertEqual(manifest["releaseId"], f"bot-v{VERSION}")
+        self.assertEqual(manifest["releaseId"], f"bot-dingyue-v{VERSION}")
         self.assertEqual(manifest["channel"], "stable")
         self.assertFalse(manifest["draft"])
         self.assertFalse(manifest["prerelease"])
@@ -117,7 +117,7 @@ class BuildFuwuReleaseTests(unittest.TestCase):
         self.assertEqual(manifest["checksums"], {
             "name": "SHA256SUMS", "sha256": hashlib.sha256(checksums).hexdigest(), "entries": {ASSET: digest},
         })
-        prefix = f"bot-{VERSION}/"
+        prefix = f"bot-dingyue-{VERSION}/"
         with tarfile.open(bundle) as archive:
             self.assertEqual(set(archive.getnames()), {
                 prefix + name for name in (
@@ -138,7 +138,7 @@ class BuildFuwuReleaseTests(unittest.TestCase):
         self.write_source(LEGACY_REVIEW_TEMPLATE, "旧版审核模板")
         self.build(revision=self.commit_sources())
         with tarfile.open(self.root / "release" / ASSET) as archive:
-            template = archive.extractfile(f"bot-{VERSION}/{LEGACY_REVIEW_TEMPLATE}")
+            template = archive.extractfile(f"bot-dingyue-{VERSION}/{LEGACY_REVIEW_TEMPLATE}")
             self.assertEqual(template.read().decode(), "旧版审核模板")
 
     def test_repeated_builds_are_byte_identical_and_preserve_existing_output(self):
@@ -157,7 +157,7 @@ class BuildFuwuReleaseTests(unittest.TestCase):
         self.assertEqual(list(empty.iterdir()), [])
 
     def test_rejects_bad_versions_and_revisions(self):
-        for version in ("v0.7.1", "0.7.10", "0.7.2", "0.7.1/../other"):
+        for version in ("v0.0.1", "0.0.10", "0.0.2", "0.0.1/../other"):
             with self.subTest(version=version), self.assertRaises(builder.BuildError):
                 self.build(version=version)
         blob = self.git("rev-parse", self.revision + ":manage.py").strip()

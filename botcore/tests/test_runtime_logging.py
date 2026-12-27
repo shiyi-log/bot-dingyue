@@ -201,6 +201,7 @@ case "$3" in
     ;;
   runserver)
     printf 'native Django bind=%s\n' "$4"
+    printf 'native Django settings=%s\n' "$DJANGO_SETTINGS_MODULE"
     printf 'native Django local_support=%s\n' "$BOT_LOCAL_SUPPORT_SETTINGS"
     printf 'native Django launch option=%s\n' "$5"
     printf 'native Django telegram=%s\n' "${ENABLE_TELEGRAM_NETWORK:-0}"
@@ -284,6 +285,7 @@ esac
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
         self.assertIn("+0800 调试 [启动器] 首选端口不可用，正在查找空闲端口。 首选端口=2001", result.stderr)
         self.assertIn("native Django bind=0.0.0.0:2002", result.stdout)
+        self.assertIn("native Django settings=config.settings", result.stdout)
         self.assertIn("native Vite proxy=http://127.0.0.1:2002", result.stdout)
         self.assertIn("--port 2000", result.stdout)
         self._assert_supervisor(result, "--with-bot", telegram="1", verbosity=2)
@@ -352,6 +354,7 @@ esac
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
         self.assertLess(result.stdout.index("数据库迁移检查完成"), result.stdout.index("正在启动网络任务监督进程"))
         self.assertIn("native Django local_support=1", result.stdout)
+        self.assertIn("native Django settings=scripts.dev_settings", result.stdout)
         self.assertIn("native Django launch option=--noreload", result.stdout)
         self.assertIn("native TRON address cache warmup", result.stdout)
         self._assert_supervisor(result, "--loopback-web")
@@ -393,6 +396,7 @@ esac
 
         self.assertEqual(result.returncode, 7, result.stdout + result.stderr)
         self.assertIn("native Django bind=[::1]:2002", result.stdout)
+        self.assertIn("native Django settings=config.settings", result.stdout)
         self.assertIn("native Django local_support=1", result.stdout)
         self._assert_supervisor(result, "--loopback-web")
         self.assertIn("native Vite proxy=http://[::1]:2002", result.stdout)
@@ -464,7 +468,7 @@ class TronCommandLoggingTests(DjangoTestCase):
     @patch("botcore.management.commands.scan_tron_blocks.local_database_process_lock")
     def test_local_scanner_reports_disabled_without_opening_network_or_lock(self, lock, configure):
         self._set_scanner_output(False)
-        for env in ({}, {"ENABLE_TRON_NETWORK": "0"}):
+        for env in ({"ENABLE_TRON_NETWORK": ""}, {"ENABLE_TRON_NETWORK": "0"}):
             with self.subTest(env=env), patch.dict(os.environ, env, clear=True):
                 stdout = StringIO()
                 call_command("scan_tron_blocks", "--local-launcher", stdout=stdout)

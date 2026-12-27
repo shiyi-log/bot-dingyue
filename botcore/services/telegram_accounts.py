@@ -176,7 +176,7 @@ def validate_runtime_configuration() -> None:
 def _load_runtime_configuration() -> tuple[int, str]:
     if not module_enabled(ACCOUNT_LOGIN_MODULE):
         raise TelegramAccountError(
-            "账号登录与会话检查已关闭，请在运行设置中开启。",
+            "账号登录与会话检查已关闭，请在 Telegram 账号页开启。",
             code="network_disabled",
         )
     return _load_credentials()

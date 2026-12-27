@@ -23,6 +23,8 @@ _RESOURCES = {
     "tron-transfer-event": "tron",
     "staff": "staff",
     "tron-alert": "tron",
+    "reading-article": "reading",
+    "reading-reward": "reading",
 }
 _VIEWS = {
     "telegram-bot-clone": "clone",
@@ -50,6 +52,8 @@ _VIEWS = {
     "bark-runtime-status": "bark",
     # private-support-session 也供运行设置登录，只限制客服专属配置。
     "private-support-settings": "support",
+    "reading-settings": "reading",
+    "reading-point-list": "reading",
 }
 _BOT_FIELDS = {
     "clone": {"clone_enabled"},
