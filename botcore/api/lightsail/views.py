@@ -3,11 +3,11 @@
 from django.utils.decorators import method_decorator
 from django.views.decorators.cache import never_cache
 from django.views.decorators.debug import sensitive_variables
-from rest_framework.parsers import JSONParser
 from rest_framework.renderers import JSONRenderer
 from rest_framework.response import Response
 from rest_framework.views import APIView
 
+from botcore.api.configuration_json import SwitchParser
 from botcore.api.lightsail import serializers
 from botcore.lightsail import service
 from botcore.lightsail.client import LightsailError, available_regions
@@ -23,7 +23,7 @@ def _validated(serializer):
 @method_decorator(never_cache, name="dispatch")
 class LightsailView(APIView):
     backoffice_permissions = "lightsail.manage"
-    parser_classes = [JSONParser]
+    parser_classes = [SwitchParser]
     renderer_classes = [JSONRenderer]
 
     def check_permissions(self, request):
@@ -72,7 +72,11 @@ class Catalog(LightsailView):
 class Instances(LightsailView):
     def get(self, request, account_id):
         scope = _validated(serializers.Scope(data=request.query_params))
-        return Response({"instances": service.instances(account_id, **scope)})
+        data = {"instances": service.instances(account_id, **scope)}
+        recent = service.recent_operations(account_id, **scope)
+        if recent:
+            data["operations"] = serializers.OperationOutput(recent, many=True).data
+        return Response(data)
 
     def post(self, request, account_id):
         data = _validated(serializers.CreateInstance(data=request.data))
@@ -83,3 +87,25 @@ class Actions(LightsailView):
     def post(self, request, account_id):
         data = _validated(serializers.InstanceAction(data=request.data))
         return Response(service.submit(account_id, data, operator_id=request.user.pk), status=202)
+
+
+class Operations(LightsailView):
+    def get(self, request, account_id):
+        scope = _validated(serializers.Scope(data=request.query_params))
+        rows = service.recent_operations(account_id, **scope)
+        return Response({"operations": serializers.OperationOutput(rows, many=True).data})
+
+
+class OperationDetail(LightsailView):
+    def get(self, request, account_id, request_id):
+        scope = _validated(serializers.Scope(data=request.query_params))
+        row = service.operation_status(account_id, request_id, **scope)
+        return Response(serializers.OperationOutput(row).data)
+
+
+class ReleaseUnknown(LightsailView):
+    def post(self, request, account_id, request_id):
+        data = _validated(serializers.ReleaseUnknown(data=request.data))
+        data.pop("confirm")
+        service.release_unknown(account_id, request_id, operator_id=request.user.pk, **data)
+        return Response(status=204)

@@ -119,7 +119,7 @@ class ModuleManagementTests(TestCase):
 
     @patch.dict(os.environ, ENABLE_TELEGRAM_ACCOUNT_NETWORK="0")
     def test_fresh_database_parent_and_independent_child_switches(self):
-        self.assertEqual(disabled_modules(), {"lightsail", "telegram_account_network"})
+        self.assertEqual(disabled_modules(), {"lightsail", "telegram_account_network", "reading"})
         initial = self.client.get("/api/modules/")
         self.assertIn("no-store", initial["Cache-Control"])
         self.assertEqual({item["key"] for item in initial.json()["modules"]}, MODULES.keys())
@@ -151,7 +151,7 @@ class ModuleManagementTests(TestCase):
         self.assertTrue(recharge["effective"])
         self.assertEqual(
             set(self.client.get("/api/backoffice/session/").json()["disabled_modules"]),
-            {"orders", "lightsail", "tron", "telegram_account_network"},
+            {"orders", "lightsail", "tron", "telegram_account_network", "reading"},
         )
         self.assertEqual(self.update("lightsail", True).status_code, 200)
         self.assertTrue(module_enabled("lightsail"))

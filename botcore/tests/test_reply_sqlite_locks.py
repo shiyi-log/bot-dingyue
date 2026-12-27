@@ -76,7 +76,7 @@ class ReplyLockTests(TransactionTestCase):
     def test_persistent_lock_exhausts_budget_without_resending(self):
         with (
             patch("botcore.bot.updates.confirm_sent_keyboard", side_effect=sqlite_error(sqlite3.SQLITE_LOCKED)) as confirm,
-            patch("botcore.bot.updates.time.sleep") as sleep,
+            patch("botcore.db_retry.time.sleep") as sleep,
             self.assertRaises(OperationalError),
         ):
             self.send()

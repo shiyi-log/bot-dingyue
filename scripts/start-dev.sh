@@ -114,6 +114,10 @@ cleanup() {
   trap - EXIT
   trap '' INT TERM
   runtime_log INFO launcher.stopping '正在停止本次启动的服务。'
+  # 监督器意外退出后，脱离父进程的辅助进程已不在进程树中，不能等 Web 服务退出再通知。
+  if [[ -n "${network_pid}" ]] && ! kill -0 "${network_pid}" 2>/dev/null; then
+    kill -TERM -- "-${network_pid}" 2>/dev/null || true
+  fi
   # 先记录服务进程树，退出时一并清理派生进程。
   local descendants pid
   if ((${#services[@]})); then
@@ -146,8 +150,11 @@ trap 'exit 143' TERM
 
 LOOPBACK_WEB=0
 loopback_hosts=""
+web_settings="${DJANGO_SETTINGS_MODULE:-config.settings}"
 if is_loopback_host "${BACKEND_HOST}" && is_loopback_host "${FRONTEND_HOST}"; then
   LOOPBACK_WEB=1
+  # 仅给回环开发服务器加载本机配置，不影响迁移、任务及自定义部署入口。
+  web_settings="${DJANGO_SETTINGS_MODULE:-scripts.dev_settings}"
   # Vite 代理保留前端 Host，Django 还需要接受直接访问的后端地址。
   loopback_hosts="${BACKEND_HOST},${frontend_url_host}"
 fi
@@ -156,7 +163,7 @@ if ((WITH_BOT || WITH_TRON_NOTIFICATIONS)); then
   export ENABLE_TELEGRAM_NETWORK=1
 fi
 # 已保存的连接由下次整组启动读取，避免 Django 单独重载后与后台任务使用不同的连接。
-BOT_LOCAL_SUPPORT_SETTINGS="${LOOPBACK_WEB}" BOT_DEV_LOOPBACK_HOSTS="${loopback_hosts}" \
+DJANGO_SETTINGS_MODULE="${web_settings}" BOT_LOCAL_SUPPORT_SETTINGS="${LOOPBACK_WEB}" BOT_DEV_LOOPBACK_HOSTS="${loopback_hosts}" \
   "${PYTHON[@]}" -u manage.py runserver "${BACKEND_HOST}:${BACKEND_PORT}" --noreload &
 pids+=("$!")
 services+=(Django)
@@ -188,7 +195,7 @@ worker_options=(--local-launcher --verbosity "${verbosity}")
 if ((LOOPBACK_WEB)); then worker_options+=(--loopback-web); fi
 if ((WITH_BOT)); then worker_options+=(--with-bot); fi
 if ((WITH_TRON_NOTIFICATIONS)); then worker_options+=(--with-tron-notifications); fi
-runtime_log INFO launcher.supervisor_starting '正在启动网络任务监督进程，网络许可跟随运行设置。'
+runtime_log INFO launcher.supervisor_starting '正在启动网络任务监督进程，按联网许可和模块配置调度。'
 # 监督器独占启动组。各业务命令由监督器另建进程组，监督器意外退出时由组长负责清理。
 set -m
 "${PYTHON[@]}" -u manage.py supervise_network_workers "${worker_options[@]}" &

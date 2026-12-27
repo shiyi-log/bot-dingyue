@@ -15,6 +15,7 @@ from botcore.commerce.recharge_notifications import ShopRechargeNotification
 from botcore.commerce.recharges import ShopReceivingAddress, ShopRechargeRequest
 from botcore.crypto import decrypt_text, encrypt_text
 from botcore.db_fields import ExactCharField, restrict_button_parent
+from botcore.reading.point_models import ReadingPointAccount, ReadingPointEntry
 from botcore.subscriptions.models import ProductPublication, SubscriptionService
 from botcore.subscriptions.draft_models import ReminderDraft
 from botcore.subscriptions.external_models import SubscriptionOperation
@@ -357,6 +358,175 @@ class TelegramGroupMember(models.Model):
         return f"{self.group} / {self.user}"
 
 
+class TelegramReadingSettings(models.Model):
+    """每台机器人独立保存限时阅读和分享奖励参数。"""
+
+    bot = models.OneToOneField(TelegramBot, on_delete=models.CASCADE, related_name="reading_settings")
+    paid_product = models.ForeignKey(
+        ShopProduct, null=True, blank=True, on_delete=models.SET_NULL, related_name="reading_settings",
+    )
+    rewards_enabled = models.BooleanField(default=True)
+    reward_minutes = models.PositiveIntegerField(default=360)
+    card_valid_hours = models.PositiveIntegerField(default=48)
+    daily_reward_limit = models.PositiveSmallIntegerField(default=1)
+    cumulative_access_limit_minutes = models.PositiveIntegerField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.CheckConstraint(condition=models.Q(reward_minutes__gt=0), name="reading_reward_minutes_positive"),
+            models.CheckConstraint(condition=models.Q(card_valid_hours__gt=0), name="reading_card_hours_positive"),
+            models.CheckConstraint(condition=models.Q(daily_reward_limit__gt=0), name="reading_daily_limit_positive"),
+            models.CheckConstraint(
+                condition=models.Q(cumulative_access_limit_minutes__isnull=True)
+                | models.Q(cumulative_access_limit_minutes__gt=0),
+                name="reading_cumulative_limit_positive",
+            ),
+        ]
+
+
+class TelegramReadingArticle(models.Model):
+    """频道中公开摘要和后台受限全文对应的一篇文章。"""
+
+    class Tier(models.TextChoices):
+        FREE = "free", "免费订阅"
+        POINTS = "points", "积分兑换订阅"
+        PAID = "paid", "付费订阅"
+
+    public_id = models.UUIDField(default=uuid4, unique=True, editable=False)
+    tier = models.CharField(max_length=8, choices=Tier.choices, default=Tier.POINTS, db_default="points")
+    bot = models.ForeignKey(TelegramBot, on_delete=models.CASCADE, related_name="reading_articles")
+    channel = models.ForeignKey(TelegramGroup, on_delete=models.PROTECT, related_name="reading_articles")
+    channel_message_id = models.PositiveBigIntegerField(null=True, blank=True)
+    publication_started_at = models.DateTimeField(null=True, editable=False)
+    title = models.CharField(max_length=255)
+    summary = models.TextField(max_length=4096)
+    body = models.TextField(max_length=4096)
+    enabled = models.BooleanField(default=True)
+    published_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["-updated_at", "-id"]
+        constraints = [
+            models.CheckConstraint(condition=models.Q(tier__in=["free", "points", "paid"]), name="reading_valid_tier"),
+            models.UniqueConstraint(
+                fields=["bot", "channel", "channel_message_id"],
+                name="unique_reading_channel_message",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["bot", "channel", "enabled"], name="reading_article_channel_idx"),
+        ]
+
+
+class TelegramReadingAccess(models.Model):
+    """按机器人、频道和读者保存当前阅读有效期。"""
+
+    class Source(models.TextChoices):
+        ADMIN = "admin", "管理员授权"
+        SHARE_REWARD = "share_reward", "分享奖励"
+
+    bot = models.ForeignKey(TelegramBot, on_delete=models.CASCADE, related_name="reading_access")
+    telegram_bot_id = models.PositiveBigIntegerField(default=0, db_default=0, editable=False)
+    channel = models.ForeignKey(TelegramGroup, on_delete=models.PROTECT, related_name="reading_access")
+    user = models.ForeignKey(TelegramUser, on_delete=models.CASCADE, related_name="reading_access")
+    expires_at = models.DateTimeField(db_index=True)
+    source = models.CharField(max_length=16, choices=Source.choices)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["bot", "telegram_bot_id", "channel", "user"], name="reading_access_owner_identity",
+            ),
+        ]
+
+    def save(self, *args, **kwargs):
+        if self._state.adding and not self.telegram_bot_id:
+            self.telegram_bot_id = self.bot.telegram_id or 0
+        return super().save(*args, **kwargs)
+
+
+class ReadingGrantReceipt(models.Model):
+    """保留一次手工授权的身份、输入和结果。旧请求不会因删除文章而成为新授权。"""
+
+    request_id = models.UUIDField(primary_key=True)
+    bot_id = models.PositiveBigIntegerField()
+    telegram_bot_id = models.PositiveBigIntegerField()
+    article_id = models.PositiveBigIntegerField()
+    channel_id = models.PositiveBigIntegerField()
+    user_id = models.PositiveBigIntegerField()
+    duration_minutes = models.PositiveIntegerField()
+    expires_at = models.DateTimeField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+
+class TelegramReadingShareCard(models.Model):
+    """记录内联卡片的选择结果和后续点击证据。"""
+
+    bot = models.ForeignKey(TelegramBot, on_delete=models.CASCADE, related_name="reading_share_cards")
+    telegram_bot_id = models.PositiveBigIntegerField(default=0, db_default=0, editable=False)
+    article = models.ForeignKey(TelegramReadingArticle, on_delete=models.CASCADE, related_name="share_cards")
+    result_id = models.CharField(max_length=64)
+    inline_message_id = models.CharField(max_length=256, blank=True, null=True)
+    sharer = models.ForeignKey(
+        TelegramUser, null=True, blank=True, on_delete=models.SET_NULL, related_name="reading_share_cards",
+    )
+    target_chat_instance = models.CharField(max_length=256, blank=True)
+    target_chat_type = models.CharField(max_length=32, blank=True)
+    target_chat_id = models.BigIntegerField(null=True, blank=True)
+    selected_at = models.DateTimeField(null=True, blank=True)
+    expires_at = models.DateTimeField(null=True, blank=True)
+    clicker = models.ForeignKey(
+        TelegramUser, null=True, blank=True, on_delete=models.SET_NULL, related_name="reading_card_clicks",
+    )
+    clicked_at = models.DateTimeField(null=True, blank=True)
+    reward_failure = models.CharField(max_length=64, blank=True)
+    rewarded_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["bot", "telegram_bot_id", "inline_message_id"],
+                name="reading_inline_identity",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=["bot", "result_id"], name="reading_card_result_idx"),
+            models.Index(fields=["expires_at"], name="reading_card_expiry_idx"),
+        ]
+
+
+class TelegramReadingReward(models.Model):
+    """按机器人、分享者、目标会话和北京时间 04:00 起算的分享日去重。"""
+
+    bot = models.ForeignKey(TelegramBot, on_delete=models.CASCADE, related_name="reading_rewards")
+    telegram_bot_id = models.PositiveBigIntegerField(default=0, db_default=0, editable=False)
+    channel = models.ForeignKey(TelegramGroup, on_delete=models.PROTECT, related_name="reading_rewards")
+    sharer = models.ForeignKey(TelegramUser, on_delete=models.CASCADE, related_name="reading_rewards")
+    clicker = models.ForeignKey(
+        TelegramUser, on_delete=models.PROTECT, related_name="reading_reward_clicks",
+    )
+    card = models.OneToOneField(TelegramReadingShareCard, on_delete=models.PROTECT, related_name="reward")
+    target_chat_instance = models.CharField(max_length=256)
+    reward_date = models.DateField()
+    minutes = models.PositiveIntegerField()
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-created_at", "-id"]
+        constraints = [
+            models.UniqueConstraint(
+                fields=["bot", "telegram_bot_id", "sharer", "target_chat_instance", "reward_date"],
+                name="reading_reward_identity",
+            ),
+        ]
+
+
 class TelegramLoginAccount(models.Model):
     class Status(models.TextChoices):
         PENDING = "pending", "Pending"
@@ -610,6 +780,10 @@ class TelegramBotButton(models.Model):
         PRICE_888_RATE = "price_888_rate", "汇率"
         PRICE_888_MINE = "price_888_mine", "我的监控"
         NOTIFICATIONS = "notifications", "通知管理"
+        CHECKIN = "checkin", "每日签到"
+        POINTS = "points", "我的积分"
+        REDEEM = "redeem", "积分兑换"
+        SUBSCRIBE = "subscribe", "阅读订阅"
         USDT_PRICE = "usdt_price", "实时 U 价"
         USER_ID = "user_id", "查询用户 ID"
         GROUP_ID = "group_id", "查询群组 ID"
@@ -1076,7 +1250,7 @@ class LightsailAccount(models.Model):
 
 
 class LightsailOperation(models.Model):
-    """仅保存请求摘要和回执，删除凭据后仍能拒绝过期重放。"""
+    """用账号版本和区域的摘要隔离操作历史。老回执不补猜目标，始终保留防重依据。"""
 
     request_id = models.UUIDField(primary_key=True)
     fingerprint = models.CharField(max_length=64)
@@ -1084,3 +1258,12 @@ class LightsailOperation(models.Model):
     reserved_until = models.DateTimeField()
     operation_id = models.CharField(max_length=128, blank=True)
     status = models.CharField(max_length=32, blank=True)
+    scope_digest = models.CharField(max_length=64, null=True, editable=False)
+    submitted_at = models.DateTimeField(null=True, editable=False)
+    instance_name = models.CharField(max_length=255, null=True, editable=False)
+    action = models.CharField(max_length=16, null=True, editable=False)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["scope_digest", "-submitted_at"], name="lightsail_scope_recent_idx"),
+        ]

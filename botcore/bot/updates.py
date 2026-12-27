@@ -1,20 +1,17 @@
 from __future__ import annotations
 
 import logging
-import sqlite3
-import time
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import timedelta
-from functools import partial
 from typing import Any, NotRequired, TypedDict
 from uuid import uuid4
 
-from django.db import OperationalError, connection, transaction
+from django.db import connection, transaction
 from django.db.models import F, Q, QuerySet
 from django.utils import timezone
 
 from botcore.bot.button_modules import ButtonCallback, module_replies, parse_button_callback
+from botcore.bot.button_presets import READING_BUTTONS
 from botcore.bot.id_query import is_id_share
 from botcore.bot.price_888_quotes import resolve_price_888_reply
 from botcore.bot.private_support import (
@@ -28,11 +25,13 @@ from botcore.bot.reminder_menu import reminder_callback_reply
 from botcore.bot.transport import TelegramReplyRejected, TelegramTransport, is_valid_update_id
 from botcore.bot.usdt_price import resolve_price_reply
 from botcore.bot.wallet_menu import refresh_recharge_reply
+from botcore.db_retry import retry_sqlite_write
 from botcore.middleware import MessageContext, plan_message_replies
 from botcore.middleware.commands import is_known_command
 from botcore.middleware.welcome import confirm_sent_keyboard, welcome_enabled
 from botcore.models import (
     TelegramBot,
+    TelegramBotButton,
     TelegramBotGroup,
     TelegramBotUser,
     TelegramGroup,
@@ -43,6 +42,13 @@ from botcore.models import (
 from botcore.modules import module_enabled, module_snapshot
 from botcore.private_notices.callbacks import NoticeCallback, notice_reply, parse_notice_callback
 from botcore.private_notices.incoming import process_business_update
+from botcore.reading import READING_COMMANDS
+from botcore.reading.callbacks import ReadingCallback, parse_reading_callback
+from botcore.reading.menu import PointCallback, parse_point_callback, reading_menu
+from botcore.reading.services import (
+    reading_callback_replies, record_chosen_inline_result, record_inline_query, refresh_reading_reply,
+)
+from botcore.tron.persistence import reserve_sqlite_write
 
 
 # Keep the component name used by existing runtime log readers.
@@ -112,6 +118,12 @@ class Reply(TypedDict):
     reminder_controls: NotRequired[bool]
     reminder_preview: NotRequired[str]
     reminder_detail: NotRequired[list[int]]
+    reading_part: NotRequired[dict[str, Any]]
+    reading_preview: NotRequired[bool]
+    inline_query_id: NotRequired[str]
+    inline_results: NotRequired[list[dict[str, Any]]]
+    cache_time: NotRequired[int]
+    is_personal: NotRequired[bool]
 
 
 def _persist_user(
@@ -246,7 +258,7 @@ def _capture_message(
                 _persist_user(member, bot, count_message=False)
             if welcome:
                 welcome_users.append(member)
-    elif welcome and first_private and not message.text.startswith("/"):
+    elif welcome and first_private and not message.text.startswith("/") and message.command not in READING_COMMANDS:
         welcome_users.append(message.sender)
 
     result = UpdateResult(
@@ -292,8 +304,11 @@ def _get_update_receipt(
 @transaction.atomic
 def _record_update(
     message: MessageUpdate, bot: TelegramBot, telegram_bot_id: int, update_id: int,
+    *, reading_entry: bool = False,
 ) -> tuple[TelegramUpdateReceipt, UpdateResult]:
-    if message.command == "/cdk" and message.private_user_id is not None and connection.features.has_select_for_update:
+    if reading_entry:
+        _lock_reading_update(bot)
+    elif message.command == "/cdk" and message.private_user_id is not None and connection.features.has_select_for_update:
         # 与调账一致先锁机器人再锁用户。MySQL 插入回执会先持有机器人外键共享锁，
         # 若两次兑换都等到核销阶段才升为排他锁，可能互相等待。
         TelegramBot.objects.select_for_update().only("pk").get(pk=bot.pk)
@@ -320,7 +335,9 @@ def _record_button_callback(
     bot: TelegramBot, telegram_bot_id: int, update_id: int,
 ) -> TelegramUpdateReceipt:
     # 模块操作和待发回复一并提交，发送失败时只重试回复。
-    if (
+    if isinstance(callback, ButtonCallback) and callback.module in READING_BUTTONS:
+        _lock_reading_update(bot)
+    elif (
         isinstance(callback, ButtonCallback) and callback.shop_action
         and callback.shop_action.action == "commit" and connection.features.has_select_for_update
     ):
@@ -341,6 +358,59 @@ def _record_button_callback(
     return receipt
 
 
+def _lock_reading_update(bot: TelegramBot) -> None:
+    # MySQL 在写入有外键的回执前锁定机器人，统一同一机器人的卡片和用户更新顺序。
+    if connection.features.has_select_for_update:
+        TelegramBot.objects.select_for_update().only("pk").get(pk=bot.pk)
+    else:
+        reserve_sqlite_write(TelegramUpdateReceipt.objects.filter(pk__isnull=True), "update_id")
+
+
+@retry_sqlite_write
+@transaction.atomic
+def _record_reading_update(
+    update: dict[str, Any], callback: ReadingCallback | PointCallback | None, bot: TelegramBot,
+    telegram_bot_id: int, update_id: int,
+) -> tuple[TelegramUpdateReceipt, int | None]:
+    """把回执、分享证据、奖励和待发回复一起提交。重放仅续发未确认的部分。"""
+    _lock_reading_update(bot)
+    receipt, created = _get_update_receipt(bot, telegram_bot_id, update_id)
+    if isinstance(callback, PointCallback):
+        user_id = callback.sender_id
+        if created:
+            user = TelegramUser.objects.filter(telegram_id=user_id).first()
+            if user is not None:
+                receipt.pending_replies = [reading_menu(bot, telegram_bot_id, user, callback.action, callback.token)]
+            else:
+                receipt.pending_replies = [{"chat_id": user_id, "text": "请先发送 /subscribe。", "reply_markup": None}]
+    elif callback is not None:
+        user_id = callback.sender_id
+        if created:
+            receipt.pending_replies = reading_callback_replies(callback, bot, telegram_bot_id)
+        elif receipt.pending_replies and not {"reading_part", "reading_preview"}.intersection(
+            receipt.pending_replies[0],
+        ):
+            # 旧版回执可能含完整正文。只重建同一读者的未确认回复，不重做奖励或触碰空回执。
+            if receipt.pending_replies[0].get("chat_id") == user_id:
+                receipt.pending_replies = reading_callback_replies(callback, bot, telegram_bot_id, allow_reward=False)
+                receipt.save(update_fields=["pending_replies"])
+    else:
+        inline = "inline_query" in update
+        event = update["inline_query" if inline else "chosen_inline_result"]
+        sender = event.get("from") if isinstance(event, dict) else None
+        user_id = sender.get("id") if isinstance(sender, dict) and is_valid_update_id(sender.get("id")) else None
+        if created and inline:
+            user_id, results = record_inline_query(update, bot)
+            receipt.pending_replies = [{
+                "inline_query_id": event["id"], "inline_results": results, "cache_time": 0, "is_personal": True,
+            }]
+        elif created:
+            record_chosen_inline_result(update, bot, telegram_bot_id)
+    if created and receipt.pending_replies:
+        receipt.save(update_fields=["pending_replies"])
+    return receipt, user_id
+
+
 def _resolve_quote(reply: Reply) -> Reply:
     # 发送超时留下的查价请求重放时也必须复核，不能从回执绕过外部访问开关。
     if ("price_888_request" in reply and not module_enabled("price_888")) or (
@@ -357,7 +427,17 @@ def _resolve_quote(reply: Reply) -> Reply:
 def _send_reply(transport: TelegramTransport, reply: Reply) -> None:
     """菜单位置仅用于确认回执，不能作为 Bot API 的参数发送。"""
     outgoing = reply.copy()
+    inline_query_id = outgoing.pop("inline_query_id", None)
+    if inline_query_id is not None:
+        results = outgoing.pop("inline_results", [])
+        cache_time = outgoing.pop("cache_time", 0)
+        is_personal = outgoing.pop("is_personal", True)
+        transport.answer_inline_query(
+            inline_query_id, results, cache_time=cache_time, is_personal=is_personal,
+        )
+        return
     outgoing.pop("keyboard_parent_id", None)
+    outgoing.pop("reading_preview", None)
     if "edit_message_id" in outgoing:
         message_id = outgoing.pop("edit_message_id")
         transport.edit_message_text(message_id=message_id, **outgoing)
@@ -365,26 +445,22 @@ def _send_reply(transport: TelegramTransport, reply: Reply) -> None:
         transport.send_message(**outgoing)
 
 
-def _retry_receipt_write(write: Callable[[], object]) -> None:
-    """只重试已结束事务的本地回执写入，发送请求始终在重试范围外。"""
-    if connection.vendor != "sqlite" or connection.in_atomic_block:
-        write()
-        return
-    deadline = time.monotonic() + 0.5
-    for delay in (0.01, 0.02, 0.04, 0.08, 0.16, 0):
-        try:
-            write()
-            return
-        except OperationalError as error:
-            # 共享缓存的表锁使用扩展错误码，低八位是 SQLite 主错误码。
-            code = getattr(error.__cause__, "sqlite_errorcode", 0)
-            if not isinstance(code, int) or (code & 0xFF) not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-                raise
-            if not delay or time.monotonic() + delay > deadline:
-                raise
-            time.sleep(delay)
+@retry_sqlite_write
+@transaction.atomic
+def _claim_replies(receipt_id: int) -> tuple[QuerySet[TelegramUpdateReceipt], list[Reply]]:
+    """先领取租约，再读取当前待发列表。遇到锁冲突时整笔回滚，绝不重试网络发送。"""
+    lease_id = uuid4()
+    now = timezone.now()
+    claimed = TelegramUpdateReceipt.objects.filter(pk=receipt_id).filter(
+        Q(send_lease_until__isnull=True) | Q(send_lease_until__lte=now),
+    ).update(send_lease_id=lease_id, send_lease_until=now + REPLY_LEASE_DURATION)
+    if not claimed:
+        raise TelegramReplyInProgress("Another worker is sending replies for this update")
+    owned = TelegramUpdateReceipt.objects.filter(pk=receipt_id, send_lease_id=lease_id)
+    return owned, owned.values_list("pending_replies", flat=True).get()
 
 
+@retry_sqlite_write
 @transaction.atomic
 def _confirm_reply(
     owned: QuerySet[TelegramUpdateReceipt], receipt: TelegramUpdateReceipt,
@@ -392,7 +468,7 @@ def _confirm_reply(
 ) -> None:
     if not owned.update(pending_replies=remaining, send_lease_until=timezone.now() + REPLY_LEASE_DURATION):
         raise TelegramReplyInProgress("Reply lease expired before the outcome could be recorded")
-    if sent is not None:
+    if sent is not None and "chat_id" in sent:
         confirm_sent_keyboard(receipt.bot_id, receipt.telegram_bot_id, sent)
 
 
@@ -400,19 +476,10 @@ def _send_pending_replies(receipt: TelegramUpdateReceipt, transport: TelegramTra
     if not receipt.pending_replies:
         return 0
 
-    lease_id = uuid4()
-    now = timezone.now()
-    claimed = TelegramUpdateReceipt.objects.filter(pk=receipt.pk).filter(
-        Q(send_lease_until__isnull=True) | Q(send_lease_until__lte=now),
-    ).update(send_lease_id=lease_id, send_lease_until=now + REPLY_LEASE_DURATION)
-    if not claimed:
-        raise TelegramReplyInProgress("Another worker is sending replies for this update")
-
-    owned = TelegramUpdateReceipt.objects.filter(pk=receipt.pk, send_lease_id=lease_id)
+    owned, pending = _claim_replies(receipt.pk)
     replies_sent = 0
+    followed: set[tuple[int, int]] = set()
     try:
-        # 获取租约后再读取，以便纳入并发重放已记录的发送进度。
-        pending = owned.values_list("pending_replies", flat=True).get()
         for index, reply in enumerate(pending, start=1):
             # 取得发送租约后再查价，发送前固定报价和时间，超时重试保持相同内容。
             resolved = _resolve_quote(reply)
@@ -422,26 +489,46 @@ def _send_pending_replies(receipt: TelegramUpdateReceipt, transport: TelegramTra
                     pending_replies=[reply, *pending[index:]], send_lease_until=timezone.now() + REPLY_LEASE_DURATION,
                 ):
                     raise TelegramReplyInProgress("报价发送租约已失效")
-            reply = refresh_recharge_reply(reply, receipt.bot_id, receipt.telegram_bot_id)
-            reply = refresh_reminder_reply(reply, receipt.bot_id, receipt.telegram_bot_id)
+            reading_part = "reading_part" in reply
+            final_part = False
+            if reading_part:
+                rendered, final_part = refresh_reading_reply(
+                    reply, receipt.bot_id, receipt.telegram_bot_id, transport, followed,
+                )
+                if rendered is None:
+                    # 阅读回执只含同一篇文章的分段。失效时只提示一次，丢弃其余失效段落。
+                    final_part = True
+                    reply = {
+                        "chat_id": reply["chat_id"], "text": "文章或阅读权限已变更，请重新查看。",
+                        "reply_markup": None,
+                    }
+                else:
+                    reply = rendered
+            elif "inline_query_id" not in reply:
+                reply = refresh_recharge_reply(reply, receipt.bot_id, receipt.telegram_bot_id)
+                reply = refresh_reminder_reply(reply, receipt.bot_id, receipt.telegram_bot_id)
             rejected_status = None
             try:
                 _send_reply(transport, reply)
             except TelegramReplyRejected as exc:
                 rejected_status = exc.status_code
+                # 私聊已被拒绝时，不继续发送同一篇文章的剩余分段。
+                final_part = reading_part
             else:
                 replies_sent += 1
             # Telegram 接收消息与本次写入之间若中断，只重发已保存的回复，业务操作由更新回执去重。
-            _retry_receipt_write(partial(
-                _confirm_reply, owned, receipt, pending[index:], reply if rejected_status is None else None,
-            ))
+            _confirm_reply(
+                owned, receipt, [] if final_part else pending[index:], reply if rejected_status is None else None,
+            )
             if rejected_status is not None:
                 logger.error(
                     "bot.reply_rejected bot_id=%d http_status=%d Telegram 拒绝了这条回复。",
                     receipt.bot_id, rejected_status,
                 )
+            if final_part:
+                break
     finally:
-        _retry_receipt_write(partial(owned.update, send_lease_id=None, send_lease_until=None))
+        retry_sqlite_write(owned.update)(send_lease_id=None, send_lease_until=None)
     return replies_sent
 
 
@@ -453,6 +540,10 @@ def handle_update(
 ) -> UpdateResult:
     """记录消息或按钮的处理结果，并续发尚未确认的回复。"""
     if not module_enabled("telegram"):
+        return UpdateResult()
+    reading_callback = parse_reading_callback(update) or parse_point_callback(update)
+    reading_event = reading_callback is not None or "inline_query" in update or "chosen_inline_result" in update
+    if (reading_event or "channel_post" in update) and not module_enabled("reading"):
         return UpdateResult()
     if "business_connection" in update or "business_message" in update:
         update_id = update.get("update_id")
@@ -466,6 +557,38 @@ def handle_update(
                 process_business_update(bot, telegram_bot_id, update)
         return UpdateResult()
 
+    if reading_event:
+        update_id = update.get("update_id")
+        if not is_valid_update_id(update_id):
+            raise ValueError("无效的 Telegram 更新编号")
+        if "inline_query" in update:
+            query = update["inline_query"]
+            if not isinstance(query, dict) or not isinstance(query.get("id"), str) or not query["id"]:
+                return UpdateResult()
+        bot = bot or TelegramBot.load_default()
+        receipt, user_id = _record_reading_update(update, reading_callback, bot, _public_bot_id(transport), update_id)
+        if reading_callback is not None:
+            try:
+                transport.answer_callback_query(reading_callback.callback_id)
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.debug("bot.callback_answer_failed bot_id=%d error_type=%s", bot.pk, type(exc).__name__)
+        return UpdateResult(user_id=user_id, replies_sent=_send_pending_replies(receipt, transport))
+
+    if "channel_post" in update:
+        update_id = update.get("update_id")
+        if not is_valid_update_id(update_id):
+            raise ValueError("无效的 Telegram 更新编号")
+        bot = bot or TelegramBot.load_default()
+        chat = None
+        with transaction.atomic():
+            receipt, created = _get_update_receipt(bot, _public_bot_id(transport), update_id)
+            if created:
+                message = update.get("channel_post")
+                chat = message.get("chat") if isinstance(message, dict) else None
+                if isinstance(chat, dict):
+                    _persist_group(chat, bot)
+        return UpdateResult(group_id=chat.get("id") if isinstance(chat, dict) else None)
+
     callback = (
         parse_button_callback(update) or parse_support_callback(update)
         or parse_notice_callback(update) or parse_reminder_callback(update)
@@ -475,7 +598,10 @@ def handle_update(
         if not is_valid_update_id(update_id):
             raise ValueError("Invalid Telegram update identifier")
         bot = bot or TelegramBot.load_default()
-        receipt = _record_button_callback(callback, bot, _public_bot_id(transport), update_id)
+        record_button = _record_button_callback
+        if isinstance(callback, ButtonCallback) and callback.module in READING_BUTTONS:
+            record_button = retry_sqlite_write(record_button)
+        receipt = record_button(callback, bot, _public_bot_id(transport), update_id)
         try:
             transport.answer_callback_query(callback.callback_id)
         except (OSError, RuntimeError, ValueError) as exc:
@@ -491,6 +617,20 @@ def handle_update(
         return UpdateResult()
 
     bot = bot or TelegramBot.load_default()
+    reading_entry = message.command in READING_COMMANDS
+    if (
+        message.command is None and message.private_user_id is not None and message.text
+        and len(message.text) <= 64 and not is_id_share(message.message) and module_enabled("reading")
+    ):
+        # 预查只决定加锁策略和旧关键词优先级。执行时再次按当前布局、上级和启停状态匹配。
+        matching = bot.buttons.filter(
+            placement=TelegramBotButton.Placement.KEYBOARD, text=message.message["text"],
+        )
+        if message.text == "签到" and not matching.exists():
+            message = replace(message, command="/checkin")
+            reading_entry = True
+        else:
+            reading_entry = matching.filter(enabled=True, module__in=READING_BUTTONS).exists()
     username = bot.username.strip().removeprefix("@").lower()
     if message.command_target and username and message.command_target != username:
         # 保留公开的用户和群组发言记录，跳过本机器人的命令、欢迎及草稿处理。
@@ -511,7 +651,8 @@ def handle_update(
     if not is_valid_update_id(update_id):
         raise ValueError("Invalid Telegram update identifier")
 
-    receipt, result = _record_update(message, bot, _public_bot_id(transport), update_id)
+    record = retry_sqlite_write(_record_update) if reading_entry else _record_update
+    receipt, result = record(message, bot, _public_bot_id(transport), update_id, reading_entry=reading_entry)
     return replace(result, replies_sent=_send_pending_replies(receipt, transport))
 
 

@@ -168,7 +168,7 @@ def configure_tron_provider(
     """校验网络开关和 TRON API Key，再构造只读客户端。密钥直接读取已存配置或环境变量。"""
     network_check = network_enabled_strict if strict_network else network_enabled
     if not network_check("tron"):
-        raise TronConfigurationError("TRON network is disabled. 请在运行设置中开启 TRON 只读网络。")
+        raise TronConfigurationError("TRON network is disabled. 请核对 TRON 网络许可和运行设置中的后台任务。")
     settings = BotSettings.objects.filter(singleton_key=1).first() or BotSettings()
     if require_monitoring and not settings.tron_monitor_enabled:
         raise TronMonitoringPaused("TRON monitoring is disabled in settings.", settings.tron_poll_interval)

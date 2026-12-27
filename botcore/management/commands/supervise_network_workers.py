@@ -62,11 +62,11 @@ def worker_commands(*, local_launcher=False, loopback_web=False, with_bot=False,
     tron = networks["tron"][0] and "tron" not in disabled
     commands = set()
     if telegram and "telegram" not in disabled:
-        if not local_launcher or version:
+        if not local_launcher or version or (loopback_web and not with_bot and not with_tron_notifications):
             commands.update(("run_bot", "process_private_messages", "deliver_tron_notifications"))
         else:
             # 保留旧版定向启动参数。仅通知投递的显式许可不能顺带启用私聊与轮询。
-            if with_bot or (loopback_web and not with_tron_notifications):
+            if with_bot:
                 commands.update(("run_bot", "process_private_messages"))
             if with_tron_notifications:
                 commands.add("deliver_tron_notifications")
@@ -211,7 +211,7 @@ class WorkerPool:
 
 
 class Command(BaseCommand):
-    help = "动态启停网络任务，开关由后台运行设置控制。"
+    help = "按联网许可、业务模块和任务配置动态启停网络任务。"
 
     def add_arguments(self, parser):
         for flag in ("local-launcher", "loopback-web", "with-bot", "with-tron-notifications"):

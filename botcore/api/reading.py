@@ -1,0 +1,317 @@
+"""限时阅读文章、机器人参数和分享奖励的后台接口。"""
+
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from django.db.models import F
+from django.db.models.deletion import ProtectedError
+from django.utils.decorators import method_decorator
+from django.views.decorators.cache import never_cache
+from rest_framework import generics, serializers, status, viewsets
+from rest_framework.decorators import action
+from rest_framework.exceptions import APIException, NotFound, PermissionDenied
+from rest_framework.response import Response
+from rest_framework.views import APIView
+
+from botcore.api.operator_access import backoffice_request_capabilities
+from botcore.api.telegram_ids import TelegramIdField
+from botcore.bot.transport import MAX_TELEGRAM_IDENTIFIER, TelegramNetworkDisabled, TelegramReplyRejected
+from botcore.db_retry import retry_sqlite_write
+from botcore.models import (
+    ReadingPointEntry,
+    ShopProduct,
+    TelegramBot,
+    TelegramBotGroup,
+    TelegramGroup,
+    TelegramReadingArticle,
+    TelegramReadingReward,
+    TelegramReadingSettings,
+    TelegramUser,
+)
+from botcore.reading.grants import GrantConflict, grant_article_access
+from botcore.reading.services import (
+    MAX_CARD_HOURS,
+    PublicationConflict,
+    PublicationUnknown,
+    publication_busy,
+    publish_article,
+    reading_settings,
+)
+from botcore.tron.persistence import reserve_sqlite_write
+
+
+def _reading_bot(request, *, lock: bool = False) -> TelegramBot:
+    params = request.query_params.getlist("bot")
+    payload = request.data if request.method == "PATCH" else {}
+    if not isinstance(payload, dict):
+        raise serializers.ValidationError({"detail": "请提交有效的阅读设置。"})
+    if len(params) > 1 or (params and "bot" in payload and params[0] != str(payload["bot"])):
+        raise serializers.ValidationError({"bot": "请指定唯一的机器人编号。"})
+    raw = params[0] if params else str(payload.get("bot", ""))
+    if not raw.isascii() or not raw.isdecimal() or len(raw) > 19 or not 0 < int(raw) <= MAX_TELEGRAM_IDENTIFIER:
+        raise serializers.ValidationError({"bot": "请指定有效的机器人编号。"})
+    bots = TelegramBot.objects.filter(pk=int(raw))
+    if lock:
+        # 先锁机器人，再校验商品，避免旧客户端并发保存其他参数时覆盖已有绑定。
+        reserve_sqlite_write(bots, "enabled")
+        bots = bots.select_for_update()
+    return generics.get_object_or_404(bots)
+
+
+class ReadingArticleSerializer(serializers.ModelSerializer):
+    bot_name = serializers.CharField(source="bot.name", read_only=True)
+    channel_title = serializers.CharField(source="channel.title", read_only=True)
+    channel_telegram_id = TelegramIdField(source="channel.telegram_id", read_only=True)
+
+    class Meta:
+        model = TelegramReadingArticle
+        fields = [
+            "id", "public_id", "bot", "bot_name", "channel", "channel_title", "channel_telegram_id",
+            "channel_message_id", "title", "summary", "body", "tier", "enabled", "published_at",
+            "created_at", "updated_at",
+        ]
+        read_only_fields = ["public_id", "channel_message_id", "published_at", "created_at", "updated_at"]
+
+    def validate_channel(self, value):
+        if value.group_type != TelegramGroup.GroupType.CHANNEL:
+            raise serializers.ValidationError("只能选择频道作为文章来源。")
+        return value
+
+    def validate(self, attrs):
+        bot = attrs.get("bot") or getattr(self.instance, "bot", None)
+        channel = attrs.get("channel") or getattr(self.instance, "channel", None)
+        if self.instance is not None:
+            if bot.pk != self.instance.bot_id:
+                raise serializers.ValidationError({"bot": "已有文章不能更换机器人，请新建文章。"})
+            if channel.pk != self.instance.channel_id:
+                raise serializers.ValidationError({"channel": "已有文章不能更换来源频道，请新建文章。"})
+        if bot is not None and channel is not None and not TelegramGroup.objects.filter(
+            pk=channel.pk, group_type=TelegramGroup.GroupType.CHANNEL,
+        ).exists():
+            raise serializers.ValidationError({"channel": "只能选择频道作为文章来源。"})
+        if bot is not None and channel is not None and not TelegramBotGroup.objects.filter(
+            bot=bot, group=channel, group_type=TelegramGroup.GroupType.CHANNEL,
+        ).exists():
+            raise serializers.ValidationError({"channel": "该频道尚未被当前机器人记录，不能发布限时阅读文章。"})
+        return attrs
+
+    def update(self, instance, validated_data):
+        # 编辑只写客户端声明的字段，保留发布状态、频道消息编号和旧客户端未提交的层级。
+        for field, value in validated_data.items():
+            setattr(instance, field, value)
+        instance.save(update_fields=[*validated_data, "updated_at"])
+        return instance
+
+
+class ReadingSettingsSerializer(serializers.ModelSerializer):
+    bot = serializers.PrimaryKeyRelatedField(queryset=TelegramBot.objects.all())
+    paid_product = serializers.IntegerField(
+        source="paid_product_id", min_value=1, max_value=MAX_TELEGRAM_IDENTIFIER, allow_null=True, required=False,
+    )
+
+    class Meta:
+        model = TelegramReadingSettings
+        fields = [
+            "bot", "rewards_enabled", "reward_minutes", "card_valid_hours", "daily_reward_limit",
+            "cumulative_access_limit_minutes", "paid_product", "updated_at",
+        ]
+        read_only_fields = ["updated_at"]
+
+    def validate_paid_product(self, value):
+        if value is None:
+            return None
+        # 下架只阻止新绑定，允许原套餐的已购读者继续使用剩余有效期。
+        products = ShopProduct.objects.select_for_update().filter(
+            pk=value, bot_id=self.instance.bot_id, subscription_days__gt=0, service__isnull=True,
+        )
+        if value != self.instance.paid_product_id:
+            products = products.filter(enabled=True)
+        if not products.exists():
+            raise serializers.ValidationError("请选择当前机器人已上架且未绑定其他服务的订阅商品。")
+        return value
+
+    def validate_card_valid_hours(self, value):
+        if not 1 <= value <= MAX_CARD_HOURS:
+            raise serializers.ValidationError(f"分享卡片有效期须为 1 至 {MAX_CARD_HOURS} 小时。")
+        return value
+
+    def validate(self, attrs):
+        if attrs.get("reward_minutes", 1) <= 0:
+            raise serializers.ValidationError({"reward_minutes": "必须为正整数。"})
+        if attrs.get("daily_reward_limit", 1) != 1:
+            raise serializers.ValidationError({"daily_reward_limit": "同一分享者在同一目标每天限领一次，北京时间 04:00 重置。"})
+        if attrs.get("cumulative_access_limit_minutes", 1) == 0:
+            raise serializers.ValidationError({"cumulative_access_limit_minutes": "请输入正整数或留空。"})
+        return attrs
+
+
+class ReadingRewardSerializer(serializers.ModelSerializer):
+    bot_name = serializers.CharField(source="bot.name", read_only=True)
+    channel_title = serializers.CharField(source="channel.title", read_only=True)
+    sharer_telegram_id = TelegramIdField(source="sharer.telegram_id", read_only=True)
+    clicker_present = serializers.SerializerMethodField()
+
+    class Meta:
+        model = TelegramReadingReward
+        fields = [
+            "id", "bot", "bot_name", "channel", "channel_title", "sharer", "sharer_telegram_id",
+            "clicker_present", "card", "target_chat_instance", "reward_date", "minutes", "created_at",
+        ]
+        read_only_fields = fields
+
+    def get_clicker_present(self, obj):
+        return bool(obj.clicker_id)
+
+
+class ReadingGrantSerializer(serializers.Serializer):
+    request_id = serializers.UUIDField()
+    user = serializers.IntegerField(min_value=1, max_value=MAX_TELEGRAM_IDENTIFIER)
+    duration_minutes = serializers.IntegerField(min_value=1, max_value=525600)
+
+    def validate_request_id(self, value):
+        if not isinstance(self.initial_data["request_id"], str):
+            raise serializers.ValidationError("请提交 UUID 格式的授权请求编号。")
+        return value
+
+
+class ReadingPublicationBusy(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "文章正在发布，请稍后再试。"
+
+
+class TelegramReadingArticleViewSet(viewsets.ModelViewSet):
+    queryset = TelegramReadingArticle.objects.select_related("bot", "channel").order_by("-updated_at", "-id")
+    serializer_class = ReadingArticleSerializer
+    filterset_fields = ["bot", "channel", "tier", "enabled"]
+    search_fields = ["title", "summary", "body", "channel__title", "channel__username"]
+    ordering_fields = ["created_at", "updated_at", "published_at", "title"]
+    backoffice_permissions = {
+        "list": "reading.read", "retrieve": "reading.read", "create": "reading.manage",
+        "update": "reading.manage", "partial_update": "reading.manage", "destroy": "reading.manage",
+        "publish": "reading.manage", "grant": "reading.manage",
+    }
+
+    def _locked_article(self):
+        # SQLite 要在读取发布标记之前保留写锁，MySQL 仅锁文章行。
+        articles = self.filter_queryset(self.get_queryset()).select_related(None)
+        reserve_sqlite_write(TelegramReadingArticle.objects.filter(pk__isnull=True), "enabled")
+        article = generics.get_object_or_404(articles.select_for_update(), pk=self.kwargs["pk"])
+        self.check_object_permissions(self.request, article)
+        if publication_busy(article):
+            raise ReadingPublicationBusy()
+        return article
+
+    @retry_sqlite_write
+    @transaction.atomic
+    def update(self, request, *args, **kwargs):
+        serializer = self.get_serializer(
+            self._locked_article(), data=request.data, partial=kwargs.get("partial", False),
+        )
+        serializer.is_valid(raise_exception=True)
+        self.perform_update(serializer)
+        return Response(serializer.data)
+
+    @retry_sqlite_write
+    @transaction.atomic
+    def destroy(self, request, *args, **kwargs):
+        try:
+            self.perform_destroy(self._locked_article())
+        except ProtectedError:
+            return Response({"detail": "已有分享奖励，请改为停用。"}, status=status.HTTP_409_CONFLICT)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
+    @action(detail=True, methods=["post"])
+    def publish(self, request, pk=None):
+        article = self.get_object()
+        try:
+            article = publish_article(article)
+        except PublicationConflict as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        except PublicationUnknown:
+            return Response(
+                {"detail": "无法确认发布结果，请先核对频道消息。确认未发出后，至少等待 5 分钟再试。"},
+                status=status.HTTP_502_BAD_GATEWAY,
+            )
+        except TelegramNetworkDisabled as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_503_SERVICE_UNAVAILABLE)
+        except TelegramReplyRejected as exc:
+            return Response({"detail": f"Telegram 拒绝发布，状态码 {exc.status_code}。"}, status=status.HTTP_502_BAD_GATEWAY)
+        except (OSError, RuntimeError, ValueError) as exc:
+            return Response({"detail": f"发布失败：{type(exc).__name__}。"}, status=status.HTTP_502_BAD_GATEWAY)
+        return Response(self.get_serializer(article).data)
+
+    @action(detail=True, methods=["post"])
+    def grant(self, request, pk=None):
+        article = self.get_object()
+        serializer = ReadingGrantSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            receipt, replayed = grant_article_access(article, **serializer.validated_data)
+        except (TelegramBot.DoesNotExist, TelegramReadingArticle.DoesNotExist, TelegramUser.DoesNotExist):
+            raise NotFound("机器人、文章或用户不存在。") from None
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({"detail": exc.messages[0]}) from exc
+        except GrantConflict as exc:
+            return Response({"detail": str(exc)}, status=status.HTTP_409_CONFLICT)
+        return Response({
+            "request_id": str(receipt.pk), "replayed": replayed, "user": receipt.user_id,
+            "channel": receipt.channel_id, "expires_at": receipt.expires_at,
+        })
+
+
+class TelegramReadingRewardViewSet(viewsets.ReadOnlyModelViewSet):
+    queryset = TelegramReadingReward.objects.filter(
+        telegram_bot_id__gt=0, telegram_bot_id=F("bot__telegram_id"),
+    ).select_related("bot", "channel", "sharer", "clicker", "card")
+    serializer_class = ReadingRewardSerializer
+    filterset_fields = ["bot", "channel", "reward_date"]
+    ordering_fields = ["created_at", "reward_date", "minutes"]
+    backoffice_permissions = "reading.read"
+
+
+class ReadingPointEntrySerializer(serializers.ModelSerializer):
+    bot = serializers.IntegerField(source="account.bot_id", read_only=True)
+    user = serializers.IntegerField(source="account.user_id", read_only=True)
+    telegram_user_id = TelegramIdField(source="account.user.telegram_id", read_only=True)
+
+    class Meta:
+        model = ReadingPointEntry
+        fields = (
+            "id", "bot", "user", "telegram_user_id", "kind", "delta", "balance_after",
+            "checkin_date", "expires_at", "created_at",
+        )
+        read_only_fields = fields
+
+
+@method_decorator(never_cache, name="dispatch")
+class ReadingPointEntryList(generics.ListAPIView):
+    backoffice_permissions = "reading.read"
+    serializer_class = ReadingPointEntrySerializer
+    filter_backends = ()
+
+    def get_queryset(self):
+        bot = _reading_bot(self.request)
+        # 同一后台机器人换绑 Telegram 账号后不显示旧身份的积分流水。
+        return ReadingPointEntry.objects.filter(
+            account__bot=bot, account__telegram_bot_id=F("account__bot__telegram_id"),
+        ).select_related("account__user").order_by("-created_at", "-pk")
+
+
+class TelegramReadingSettingsView(APIView):
+    backoffice_permissions = {"get": "reading.read", "patch": "reading.manage"}
+
+    def get(self, request):
+        settings = reading_settings(_reading_bot(request))
+        return Response(ReadingSettingsSerializer(settings).data)
+
+    @retry_sqlite_write
+    @transaction.atomic
+    def patch(self, request):
+        if isinstance(request.data, dict) and "paid_product" in request.data:
+            if "commerce.products.manage" not in backoffice_request_capabilities(request._request):
+                raise PermissionDenied("绑定付费阅读订阅需要商品管理权限。")
+        bot = _reading_bot(request, lock=True)
+        settings = reading_settings(bot)
+        serializer = ReadingSettingsSerializer(settings, data={**request.data, "bot": bot.pk}, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)

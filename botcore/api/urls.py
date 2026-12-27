@@ -28,6 +28,9 @@ from botcore.api.private_support import support_session, support_settings
 from botcore.api.products import ProductViewSet, SubscriptionList
 from botcore.api.recharge_review import RechargeReviewView
 from botcore.api.recharges import RechargeAddressView, RechargeBotList, RechargeViewSet
+from botcore.api.reading import (
+    ReadingPointEntryList, TelegramReadingArticleViewSet, TelegramReadingRewardViewSet, TelegramReadingSettingsView,
+)
 from botcore.api.runtime_connections import runtime_connections
 from botcore.api.staff import StaffViewSet
 from botcore.api.system.views import (
@@ -66,6 +69,8 @@ router.register("tron/addresses", TronAddressViewSet, basename="tron-address")
 router.register("tron/events", TronTransferEventViewSet, basename="tron-transfer-event")
 router.register("tron/alerts", TronAlertViewSet, basename="tron-alert")
 router.register("staff", StaffViewSet, basename="staff")
+router.register("reading/articles", TelegramReadingArticleViewSet, basename="reading-article")
+router.register("reading/rewards", TelegramReadingRewardViewSet, basename="reading-reward")
 
 urlpatterns = [
     path("modules/", ModuleList.as_view(), name="module-list"),
@@ -75,6 +80,15 @@ urlpatterns = [
     path("lightsail/accounts/<int:account_id>/instances/", lightsail.Instances.as_view(), name="lightsail-instances"),
     path("lightsail/accounts/<int:account_id>/catalog/", lightsail.Catalog.as_view(), name="lightsail-catalog"),
     path("lightsail/accounts/<int:account_id>/actions/", lightsail.Actions.as_view(), name="lightsail-actions"),
+    path("lightsail/accounts/<int:account_id>/operations/", lightsail.Operations.as_view(), name="lightsail-operations"),
+    path(
+        "lightsail/accounts/<int:account_id>/operations/<uuid:request_id>/",
+        lightsail.OperationDetail.as_view(), name="lightsail-operation",
+    ),
+    path(
+        "lightsail/accounts/<int:account_id>/operations/<uuid:request_id>/release/",
+        lightsail.ReleaseUnknown.as_view(), name="lightsail-release",
+    ),
     path("tron/freeze-settings/", FreezeSettingsView.as_view(), name="tron-freeze-settings"),
     path("tron/freeze-settings/broadcasts/", FreezeBroadcastList.as_view(), name="tron-freeze-broadcast-list"),
     path(
@@ -103,6 +117,8 @@ urlpatterns = [
     path("network-options/", NetworkOptionsView.as_view(), name="network-options"),
     path("network-options/<slug:key>/", NetworkOptionsView.as_view(), name="network-option-detail"),
     path("runtime-connections/", runtime_connections, name="runtime-connections"),
+    path("reading/settings/", TelegramReadingSettingsView.as_view(), name="reading-settings"),
+    path("reading/points/", ReadingPointEntryList.as_view(), name="reading-point-list"),
     path("logs/", OperationLogListView.as_view(), name="operation-log-list"),
     path("logs/settings/", OperationLogSettingsView.as_view(), name="operation-log-settings"),
     path("private-support/session/", support_session, name="private-support-session"),

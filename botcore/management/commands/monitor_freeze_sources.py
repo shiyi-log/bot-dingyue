@@ -62,7 +62,7 @@ class Command(BaseCommand):
                 return
             if once:
                 raise CommandError(
-                    "请在运行设置核对待打包节点、HTTPS 主机名单和 TRON 网络开关，或启用 Telegram 个人账号网络。",
+                    "请核对运行设置中的待打包节点、HTTPS 主机名单及 TRON 或 Telegram 个人账号的联网许可。",
                     returncode=78,
                 )
             # 常驻模式保留本地检查循环，网络或来源配置恢复后即可重新发现来源。

@@ -16,7 +16,7 @@ from botcore.runtime_logging import RuntimeWarningLimiter, write_runtime_event
 
 
 class Command(BaseCommand):
-    help = "投递第三方私聊通知，默认关闭网络。可离线清理过期记录。"
+    help = "投递第三方私聊通知。可离线清理过期记录。"
 
     def add_arguments(self, parser):
         mode = parser.add_mutually_exclusive_group()
@@ -32,7 +32,7 @@ class Command(BaseCommand):
         if not prune_only and not network_enabled():
             if local_launcher:
                 return
-            raise CommandError("第三方私聊通知未启用。请在后台运行设置中开启秘书模式第三方通知网络。")
+            raise CommandError("第三方私聊通知未启用。请核对第三方通知许可和后台运行设置中的任务状态。")
         stop = threading.Event()
         handlers = {}
         if threading.current_thread() is threading.main_thread():

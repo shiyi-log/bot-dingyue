@@ -21,6 +21,10 @@ INSTANCE = {
     "tags": [{"key": "internal", "value": "sensitive"}], "sshKeyName": "sensitive",
 }
 OPERATION = {"id": "op-1", "resourceName": NAME, "resourceType": "Instance", "status": "Started"}
+OPERATION_TYPES = {
+    "create": "CreateInstance", "start": "StartInstance", "stop": "StopInstance",
+    "reboot": "RebootInstance", "delete": "DeleteInstance",
+}
 
 
 class LightsailClientTests(TestCase):
@@ -136,6 +140,25 @@ class LightsailClientTests(TestCase):
                 }],
             })
 
+    def test_create_name_check_requires_explicit_not_found(self):
+        params = {"instanceName": NAME}
+        self.stub.add_client_error("get_instance", "NotFoundException", expected_params=params)
+        self.stub.add_response("get_instance", {"instance": INSTANCE}, params)
+        self.stub.add_client_error(
+            "get_instance", "AccessDeniedException", service_message="sensitive", expected_params=params,
+        )
+        with self.stub:
+            self.assertIsNone(self.client.require_available_name(NAME))
+            with self.assertRaises(LightsailError) as duplicate:
+                self.client.require_available_name(NAME)
+            self.assertEqual(duplicate.exception.status, 409)
+            with self.assertRaises(LightsailError) as denied:
+                self.client.require_available_name(NAME)
+            self.assertEqual(denied.exception.status, 502)
+            self.assertNotIn("sensitive", str(denied.exception))
+        self.assertEqual(self.before_read.call_count, 3)
+        self.transport.assert_not_called()
+
     def test_creates_a_single_instance_and_dispatches_only_allowed_actions(self):
         response = {"operations": [OPERATION]}
         expected = {"operation_id": "op-1", "status": "Started"}
@@ -157,11 +180,65 @@ class LightsailClientTests(TestCase):
             [], [{**OPERATION, "status": "Failed", "errorDetails": "sensitive"}],
             [{**OPERATION, "resourceName": "different"}], [{**OPERATION, "status": "unexpected"}],
             [OPERATION, {**OPERATION, "errorCode": "sensitive"}],
+            [OPERATION, {**OPERATION, "id": "op-2"}],
+            [{**OPERATION, "operationType": "DeleteInstance"}],
+            [{**OPERATION, "location": {"regionName": "us-west-2"}}],
+            [{**OPERATION, "isTerminal": True}],
+            [{**OPERATION, "id": " " * 3}],
+            [{**OPERATION, "id": "x" * 129}],
         ):
             self.stub.add_response("start_instance", {"operations": operations})
             with self.subTest(operations=operations), self.stub, self.assertRaises(LightsailError) as caught:
                 self.client.act("start", NAME)
             self.assertNotIn("sensitive", str(caught.exception))
+
+    def test_operation_checks_all_instance_actions_and_only_returns_id_and_status(self):
+        with self.stub:
+            for action, operation_type in OPERATION_TYPES.items():
+                for status in ("NotStarted", "Started", "Completed", "Succeeded", "Failed"):
+                    op = {
+                        **OPERATION, "operationType": operation_type, "status": status,
+                        "isTerminal": status in {"Completed", "Succeeded", "Failed"},
+                        "location": {"regionName": REGION}, "operationDetails": "sensitive",
+                    }
+                    if status == "Failed":
+                        op.update(errorCode="error", errorDetails="sensitive")
+                    self.stub.add_response("get_operation", {"operation": op}, {"operationId": "op-1"})
+                    with self.subTest(action=action, status=status):
+                        self.assertEqual(self.client.operation("op-1", action, NAME), {
+                            "operation_id": "op-1", "status": status,
+                        })
+        self.assertEqual(self.before_read.call_count, 25)
+        self.transport.assert_not_called()
+
+    def test_operation_rejects_mismatched_scope_and_conflicting_outcomes(self):
+        expected = {**OPERATION, "operationType": "StartInstance"}
+        for op in (
+            OPERATION, {**expected, "id": "sensitive"}, {**expected, "resourceType": "Disk"},
+            {**expected, "resourceName": "sensitive"}, {**expected, "operationType": "DeleteInstance"},
+            {**expected, "location": {"regionName": "us-west-2"}}, {**expected, "isTerminal": True},
+            {**expected, "status": "Succeeded", "isTerminal": False},
+            {**expected, "status": "Succeeded", "errorCode": "sensitive"},
+            {**expected, "status": "unexpected"}, {},
+        ):
+            self.stub.add_response("get_operation", {"operation": op}, {"operationId": "op-1"})
+            with self.subTest(op=op), self.stub, self.assertRaises(LightsailError) as caught:
+                self.client.operation("op-1", "start", NAME)
+            self.assertEqual(caught.exception.status, 502)
+            self.assertNotIn("sensitive", str(caught.exception))
+
+    def test_operation_rechecks_network_and_sanitizes_query_errors(self):
+        self.before_read.side_effect = LightsailError("网络已关闭。", 503)
+        with self.assertRaises(LightsailError) as denied:
+            self.client.operation("op-1", "stop", NAME)
+        self.assertEqual(denied.exception.status, 503)
+        self.transport.assert_not_called()
+        self.before_read.side_effect = None
+        self.stub.add_client_error("get_operation", "AccessDeniedException", service_message="sensitive")
+        with self.stub, self.assertRaises(LightsailError) as caught:
+            self.client.operation("op-1", "stop", NAME)
+        self.assertEqual(caught.exception.status, 502)
+        self.assertNotIn("sensitive", str(caught.exception))
 
     def test_aws_exceptions_are_sanitized(self):
         for code, status in (

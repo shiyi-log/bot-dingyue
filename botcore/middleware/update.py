@@ -8,7 +8,7 @@ from functools import partial
 from typing import TYPE_CHECKING, Any, Protocol
 
 from botcore.bot.button_modules import MONITOR_MENU_ACTIONS, parse_button_callback
-from botcore.bot.button_presets import MONITOR_SHORTCUTS, PRICE_888_SHORTCUTS
+from botcore.bot.button_presets import MONITOR_SHORTCUTS, PRICE_888_SHORTCUTS, READING_BUTTONS
 from botcore.bot.log_identity import telegram_log_identity
 from botcore.bot.private_support import parse_support_callback
 from botcore.bot.tron_subscription_menu import KIND_LABELS, METRICS, STATUS_ACTIONS
@@ -30,6 +30,7 @@ COMMAND_LABELS = {
     "/start": "开始会话", "/id": "查询用户 ID", "/chatid": "查询会话 ID", "/monitor": "查询监听快照",
     "/shop_recharge": "商城充值", "/cdk": "CDK 兑换", "/cancel": "取消操作",
     "/reminders": "私人定时提醒",
+    "/checkin": "每日签到", "/points": "我的积分", "/redeem": "积分兑换", "/subscribe": "阅读订阅",
 }
 MESSAGE_LABELS = {
     "users_shared": "分享用户", "user_shared": "分享用户", "chat_shared": "分享群组或频道",
@@ -41,6 +42,7 @@ MESSAGE_LABELS = {
     "text": "文字消息",
 }
 MODULE_LABELS = {
+    **{module: module.label for module in READING_BUTTONS},
     **{module: module.label for module in MONITOR_SHORTCUTS},
     **{module: module.label for module in PRICE_888_SHORTCUTS},
     "notifications": "通知管理",

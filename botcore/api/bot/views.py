@@ -4,7 +4,7 @@ import sqlite3
 
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 from django.core.exceptions import ValidationError as ModelValidationError
-from django.db import OperationalError, transaction
+from django.db import DatabaseError, IntegrityError, OperationalError, transaction
 from django.db.models import BigIntegerField, Case, Count, F, FilteredRelation, OuterRef, Q, Subquery, When
 from django.db.models.deletion import ProtectedError, RestrictedError
 from django.db.models.functions import Coalesce
@@ -22,6 +22,7 @@ from botcore.api.backoffice_permissions import require_backoffice_fields
 from botcore.api.bot.bark_device import BarkDeviceUpdate
 from botcore.api.bot.notification_settings import NotificationSettingsUpdate, notification_settings_data
 from botcore.api.bot.serializers import (
+    ReadingKeyboardInput,
     TelegramBotButtonConflict,
     TelegramBotButtonPresetSerializer,
     TelegramBotButtonSerializer,
@@ -32,9 +33,10 @@ from botcore.api.bot.serializers import (
     TelegramUserSerializer,
     update_current_button,
 )
+from botcore.api.configuration_json import SwitchParser
 from botcore.api.module_middleware import disabled_bot_fields, is_directory_selection, request_disabled_modules
 from botcore.api.operator_access import backoffice_request_capabilities, has_superuser_session
-from botcore.bot.admin_operations import clone_bot, lock_button_bots, save_button_preset
+from botcore.bot.admin_operations import add_reading_keyboard, clone_bot, lock_button_bots, save_button_preset
 from botcore.bot.button_presets import SUBMENU_PRESETS
 from botcore.bot.polling_status import polling_key
 from botcore.commerce.models import ShopCurrency, ShopLedgerEntry
@@ -204,6 +206,29 @@ class TelegramBotButtonViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=["get"], url_path="submenu-presets")
     def submenu_presets(self, request):
         return Response(SUBMENU_PRESETS)
+
+    @action(
+        detail=False, methods=["post"], url_path="reading-keyboard", backoffice_permissions="buttons.manage",
+        serializer_class=ReadingKeyboardInput, parser_classes=[SwitchParser],
+    )
+    def reading_keyboard(self, request):
+        if request.query_params:
+            raise serializers.ValidationError({"detail": "请在请求正文中指定机器人。"})
+        serializer = self.get_serializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        try:
+            created, existing = add_reading_keyboard(serializer.validated_data["bot"])
+        except TelegramBot.DoesNotExist:
+            raise NotFound("未找到该机器人。") from None
+        except DjangoPermissionDenied as error:
+            return Response({"detail": str(error), "code": "module_disabled", "module": "reading"}, status=403)
+        except ModelValidationError as error:
+            raise TelegramBotButtonConflict(error.messages[0]) from None
+        except IntegrityError:
+            raise TelegramBotButtonConflict() from None
+        except DatabaseError:
+            return Response({"detail": "暂时无法确认添加结果，请刷新后核对。"}, status=503)
+        return Response({"created": created, "existing": existing})
 
     def get_object(self):
         if self.action not in {"update", "partial_update", "destroy"}:

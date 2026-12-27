@@ -12,6 +12,7 @@ from botcore.bot.id_query import is_id_share
 from botcore.middleware.base import Handler, MessageContext
 from botcore.models import TelegramBotUser, TelegramUser
 from botcore.modules import module_enabled
+from botcore.tron.telegram_message import TELEGRAM_TEXT_LIMIT, telegram_text_length
 
 if TYPE_CHECKING:
     from botcore.bot.updates import Reply
@@ -144,4 +145,17 @@ def welcome_middleware(context: MessageContext, next_handler: Handler) -> None:
                 "reply_markup": reply_markup,
             })
     _sync_private_keyboard(context)
+    if (
+        private_chat and context.message.command == "/start" and context.replies
+        and "keyboard" not in (context.replies[-1].get("reply_markup") or {})
+        and context.bot.enabled and module_enabled("reading")
+    ):
+        # 日常入口只取后台布局。未配置或已删除按键时仍可发送命令。
+        welcome = context.replies[-1]
+        prompt = "每日签到 /checkin  ·  阅读订阅 /subscribe"
+        text = f"{welcome['text']}\n\n{prompt}"
+        if telegram_text_length(text) <= TELEGRAM_TEXT_LIMIT:
+            welcome["text"] = text
+        else:
+            context.replies.append({"chat_id": context.message.chat_id, "text": prompt, "reply_markup": None})
     next_handler(context)
