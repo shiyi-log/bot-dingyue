@@ -20,10 +20,12 @@ import {
   getLightsailInstances,
   isUncertainWrite,
   lightsailRequestId,
+  releaseLightsailOperation,
 } from '#/api/lightsail';
 
 import CreateInstanceModal from './create-instance-modal.vue';
 import {
+  canRelease,
   finished,
   operationStates,
   useLightsailOperations,
@@ -65,6 +67,7 @@ const rows = shallowRef<LightsailInstance[]>([]);
 const error = shallowRef('');
 const loading = shallowRef(false);
 const creating = shallowRef(false);
+const releaseTarget = shallowRef<LightsailOperationRecord>();
 const pending = shallowRef<{
   action: LightsailAction;
   row: LightsailInstance;
@@ -137,7 +140,8 @@ function openAction(identity: string, action: LightsailAction) {
     !available(row.state).includes(action) ||
     loading.value ||
     lockedNames.value.includes(row.name) ||
-    saving.value
+    saving.value ||
+    releaseTarget.value
   )
     return;
   confirmName.value = '';
@@ -162,10 +166,52 @@ function finish(
   if (lifetime.signal.aborted) return;
   dispatch = undefined;
   pending.value = undefined;
+  releaseTarget.value = undefined;
   creating.value = false;
   saving.value = false;
   notice.value = { type, message };
   void reload();
+}
+
+function openRelease(row: LightsailOperationRecord) {
+  if (saving.value || loading.value || checking.value || !canRelease(row))
+    return;
+  confirmName.value = '';
+  releaseTarget.value = row;
+}
+
+const releaseReady = computed(() => {
+  const row = releaseTarget.value;
+  return (
+    !!row &&
+    !loading.value &&
+    records.value.includes(row) &&
+    canRelease(row) &&
+    confirmName.value === row.name
+  );
+});
+
+async function submitRelease() {
+  const row = releaseTarget.value;
+  if (!row || !releaseReady.value || saving.value || lifetime.signal.aborted)
+    return;
+  saving.value = true;
+  stop();
+  try {
+    await releaseLightsailOperation(
+      props.scope,
+      row.request_id,
+      confirmName.value,
+    );
+    if (lifetime.signal.aborted) return;
+    sync([{ ...row, can_release: false, released: true }]);
+    finish('success', `${row.name} 已解除本地占用，AWS 操作结果仍未知。`);
+  } catch (error_) {
+    finish(
+      'warning',
+      botApiErrorMessage(error_, '无法确认解除结果，请刷新实例核对。'),
+    );
+  }
 }
 
 function creatingInstance(request: Pick<Dispatch, 'name' | 'request_id'>) {
@@ -280,14 +326,21 @@ onBeforeUnmount(() => {
         <div class="management-toolbar-actions">
           <Button
             :loading="loading"
-            :disabled="saving || creating || !!pending"
+            :disabled="saving || creating || !!pending || !!releaseTarget"
             @click="reload"
           >
             刷新实例
           </Button>
           <Button
             type="primary"
-            :disabled="loading || !!error || saving || creating || !!pending"
+            :disabled="
+              loading ||
+              !!error ||
+              saving ||
+              creating ||
+              !!pending ||
+              !!releaseTarget
+            "
             @click="creating = true"
           >
             新建实例
@@ -363,6 +416,7 @@ onBeforeUnmount(() => {
             :disabled="
               saving ||
               loading ||
+              !!releaseTarget ||
               !record.identity ||
               lockedNames.includes(record.name)
             "
@@ -400,21 +454,45 @@ onBeforeUnmount(() => {
         </div>
         <div class="min-w-0 text-sm">
           <small>请求编号 · {{ record.request_id }}</small>
-          <small v-if="record.operation_id">AWS 操作编号 · {{ record.operation_id }}</small>
+          <small v-if="record.operation_id">
+            AWS 操作编号 · {{ record.operation_id }}
+          </small>
         </div>
-        <div class="flex items-center gap-1">
+        <div class="flex flex-wrap items-center gap-1">
           <Tag :color="operationStates[record.status][1]">
             {{ operationStates[record.status][0] }}
           </Tag>
+          <Tag v-if="record.status === 'Unknown' && record.released === true">
+            已解除占用
+          </Tag>
           <Button
-            v-if="!finished(record)"
+            v-else-if="!finished(record)"
             size="small"
             type="link"
             :loading="checking === record.request_id"
-            :disabled="!!checking || saving || creating || !!pending"
+            :disabled="
+              !!checking || saving || creating || !!pending || !!releaseTarget
+            "
             @click="check(record)"
           >
             查询结果
+          </Button>
+          <Button
+            v-if="canRelease(record)"
+            size="small"
+            type="link"
+            danger
+            :disabled="
+              loading ||
+              !!checking ||
+              saving ||
+              creating ||
+              !!pending ||
+              !!releaseTarget
+            "
+            @click="openRelease(record)"
+          >
+            解除占用
           </Button>
         </div>
       </li>
@@ -430,6 +508,51 @@ onBeforeUnmount(() => {
     @submitted="submitted"
     @uncertain="uncertain"
   />
+  <Modal
+    v-if="releaseTarget"
+    open
+    title="解除本地占用"
+    :closable="!saving"
+    :keyboard="!saving"
+    :mask-closable="false"
+    cancel-text="取消"
+    ok-text="确认解除"
+    :ok-button-props="{ danger: true, disabled: !releaseReady }"
+    :cancel-button-props="{ disabled: saving }"
+    :confirm-loading="saving"
+    @cancel="!saving && (releaseTarget = undefined)"
+    @ok="submitRelease"
+  >
+    <div class="grid gap-3 py-2">
+      <p class="break-all">
+        {{ scope.account.name }} · #{{ scope.account.id }} / {{ scope.region }}
+      </p>
+      <strong class="break-all">
+        {{
+          releaseTarget.action === 'create'
+            ? '创建'
+            : actions[releaseTarget.action].label
+        }}
+        · {{ releaseTarget.name }}
+      </strong>
+      <small>请求编号 · {{ releaseTarget.request_id }}</small>
+      <Alert
+        type="warning"
+        message="仅解除本地占用，不会重发或取消 AWS 操作。"
+        description="请先在 AWS 控制台核实原请求已结束或未执行。若仍在处理中，解除后再次提交可能产生重复操作或费用。"
+        show-icon
+      />
+      <label class="grid gap-1">
+        已在 AWS 控制台核实，输入完整实例名称以确认解除
+        <Input
+          v-model:value="confirmName"
+          :disabled="saving"
+          aria-label="解除占用实例名称"
+          autocomplete="off"
+        />
+      </label>
+    </div>
+  </Modal>
   <Modal
     v-if="pending"
     open
@@ -449,8 +572,10 @@ onBeforeUnmount(() => {
       <p class="break-all">
         {{ scope.account.name }} · #{{ scope.account.id }} / {{ scope.region }}
       </p>
-      <strong class="break-all">{{ pending.row.name }} ·
-        {{ pending.row.public_ip || pending.row.zone }}</strong>
+      <strong class="break-all">
+        {{ pending.row.name }} ·
+        {{ pending.row.public_ip || pending.row.zone }}
+      </strong>
       <Alert
         type="warning"
         :message="actions[pending.action].warning"
@@ -472,7 +597,7 @@ onBeforeUnmount(() => {
 <style scoped>
 .operation-row {
   display: grid;
-  grid-template-columns: minmax(150px, 1fr) minmax(200px, 2fr) 160px;
+  grid-template-columns: minmax(150px, 1fr) minmax(200px, 2fr) 240px;
   gap: 12px;
   align-items: center;
   padding-block: 12px;

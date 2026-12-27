@@ -28,6 +28,8 @@
 
 迁移 `0068_lightsail_operation_tracking` 增加账号范围摘要、实例名、动作、提交时间及查询索引。原回执保留原编号、防重摘要和占位期限，缺少操作范围的旧记录不出现在新列表中。操作查询需要 `lightsail:GetOperation`，创建同名检查需要 `lightsail:GetInstance`。详见[光帆操作契约](backend-api.md#aws-lightsail)。
 
+结果未知的请求不再自动解除占用。先核对 AWS，在当前账号版本的「最近操作」中解除已满两分钟的未知占用，再变更凭据或回退版本。已解除的记录仍保留原始结果与请求编号。
+
 升级前暂停新的云端操作并备份 SQL 库。优先保留新增可空列回退代码。回退至 `0067` 会清除新增跟踪信息，须先在 AWS 核实尚未完成的操作。回退数据库不会撤销云端操作或费用。使用 `test_lightsail_api`、`test_lightsail_client`、`test_lightsail_concurrency`、`test_lightsail_migration` 和光帆 Vitest 进行离线验收。
 
 ### 联网许可与后台任务

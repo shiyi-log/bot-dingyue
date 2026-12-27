@@ -48,6 +48,7 @@ _OPERATIONS = {
     ("lightsail-account", "DELETE"): ("aws-accounts", "delete"),
     ("lightsail-instances", "POST"): ("lightsail", "create"),
     ("lightsail-actions", "POST"): ("lightsail", "instance_action"),
+    ("lightsail-release", "POST"): ("lightsail", "instance_action"),
     ("telegram-bot-list", "POST"): ("bots", "create"),
     ("telegram-bot-detail", "PUT"): ("bots", "update"),
     ("telegram-bot-detail", "PATCH"): ("bots", "update"),

@@ -84,6 +84,10 @@ urlpatterns = [
         "lightsail/accounts/<int:account_id>/operations/<uuid:request_id>/",
         lightsail.OperationDetail.as_view(), name="lightsail-operation",
     ),
+    path(
+        "lightsail/accounts/<int:account_id>/operations/<uuid:request_id>/release/",
+        lightsail.ReleaseUnknown.as_view(), name="lightsail-release",
+    ),
     path("tron/freeze-settings/", FreezeSettingsView.as_view(), name="tron-freeze-settings"),
     path("tron/freeze-settings/broadcasts/", FreezeBroadcastList.as_view(), name="tron-freeze-broadcast-list"),
     path(

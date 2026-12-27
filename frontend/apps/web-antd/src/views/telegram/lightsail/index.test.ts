@@ -667,3 +667,143 @@ it(
     expect(button('删除')).toBeDefined();
   },
 );
+
+const unknown = (changes: Partial<LightsailOperationRecord> = {}) =>
+  operation({
+    can_release: true,
+    operation_id: '',
+    released: false,
+    status: 'Unknown',
+    submitted_at: new Date(Date.now() - 180_000).toISOString(),
+    ...changes,
+  });
+
+function withOperations(...operations: LightsailOperationRecord[]) {
+  return { data: { instances: [instance], operations } };
+}
+
+it(
+  '已过期的未知操作仍占用实例，完整输入后双击只解除一次且不调用云端操作',
+  { timeout: 30_000 },
+  async () => {
+    const row = unknown();
+    const pending = pendingResponse();
+    request
+      .mockResolvedValueOnce(directory())
+      .mockResolvedValueOnce(withOperations(row))
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(
+        withOperations({ ...row, released: true, can_release: false }),
+      );
+    mount();
+    await click('解除占用');
+    expect(body()).toContain('仅解除本地占用，不会重发或取消 AWS 操作');
+    expect(body()).toContain('AWS 控制台');
+    await input('解除占用实例名称', 'Web-01');
+    expect(button('确认解除')?.disabled).toBe(true);
+    expect(writes()).toHaveLength(0);
+    await input('解除占用实例名称', row.name);
+    const confirm = button('确认解除');
+    assert(confirm);
+    confirm.click();
+    confirm.click();
+    await nextTick();
+    expect(writes()).toHaveLength(1);
+    expect(writes()[0]![0]).toMatchObject({
+      url: `${path}2/operations/${row.request_id}/release/`,
+      method: 'POST',
+    });
+    expect(writes()[0]![0].data).toEqual({
+      confirm_name: row.name,
+      confirm: true,
+      region: account.region,
+      version: account.version,
+    });
+    pending.resolve({ data: undefined, status: 204 });
+    await vi.waitFor(() => expect(button('停止')?.disabled).toBe(false));
+    expect(body()).toContain('结果未知');
+    expect(body()).toContain('已解除占用');
+    expect(button('解除占用')).toBeUndefined();
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(writes()).toHaveLength(1);
+  },
+);
+
+it(
+  '不允许自行按时间解锁或解除已知操作，超过五条仍可核对未知回执',
+  { timeout: 30_000 },
+  async () => {
+    const row = unknown({ can_release: false });
+    const known = Array.from({ length: 5 }, (_, index) =>
+      operation({
+        request_id: `request-${index}`,
+        name: `other-${index}`,
+        status: 'Succeeded',
+        can_release: true,
+      }),
+    );
+    request
+      .mockResolvedValueOnce(directory())
+      .mockResolvedValueOnce(withOperations(...known, row))
+      .mockResolvedValueOnce({ data: { ...row, can_release: true } });
+    mount();
+    await vi.waitFor(() => expect(body()).toContain(row.request_id));
+    expect(button('停止')?.disabled).toBe(true);
+    expect(button('解除占用')).toBeUndefined();
+    await click('查询结果');
+    await vi.waitFor(() => expect(button('解除占用')).toBeDefined());
+    expect(button('停止')?.disabled).toBe(true);
+    expect(writes()).toHaveLength(0);
+  },
+);
+
+it(
+  '解除占用冲突显示后端原因，并重新读取结果',
+  { timeout: 30_000 },
+  async () => {
+    const row = unknown();
+    request
+      .mockResolvedValueOnce(directory())
+      .mockResolvedValueOnce(withOperations(row))
+      .mockRejectedValueOnce({
+        isAxiosError: true,
+        response: { status: 409, data: { detail: '该请求已收到云端回执。' } },
+      })
+      .mockResolvedValueOnce(withOperations(operation()));
+    mount();
+    await click('解除占用');
+    await input('解除占用实例名称', row.name);
+    await click('确认解除');
+    await vi.waitFor(() => expect(body()).toContain('该请求已收到云端回执。'));
+    expect(button('解除占用')).toBeUndefined();
+    expect(button('停止')?.disabled).toBe(true);
+    expect(writes()).toHaveLength(1);
+  },
+);
+
+it(
+  '切换区域后忽略原账号区域解除占用的迟到响应',
+  { timeout: 30_000 },
+  async () => {
+    const row = unknown();
+    const pending = pendingResponse();
+    request
+      .mockResolvedValueOnce(directory())
+      .mockResolvedValueOnce(withOperations(row))
+      .mockReturnValueOnce(pending.promise)
+      .mockResolvedValueOnce(list({ ...instance, name: 'web-new' }));
+    mount();
+    await click('解除占用');
+    await input('解除占用实例名称', row.name);
+    await click('确认解除');
+    await choose('AWS 区域', 'ap-southeast-1');
+    await vi.waitFor(() => expect(body()).toContain('web-new'));
+    pending.resolve({ data: undefined, status: 204 });
+    await nextTick();
+    await nextTick();
+    expect(body()).not.toContain('已解除');
+    expect(body()).not.toContain(row.name);
+    expect(request).toHaveBeenCalledTimes(4);
+    expect(writes()).toHaveLength(1);
+  },
+);

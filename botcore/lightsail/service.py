@@ -147,9 +147,50 @@ def _check_scope(account_id: int, version: int) -> None:
 def recent_operations(account_id: int, version: int, region: str) -> list[LightsailOperation]:
     """列表只读取同一账号版本、同一区域的本地记录，不逐台查询云端。"""
     _check_scope(account_id, version)
-    return list(LightsailOperation.objects.filter(
-        scope_digest=_scope(account_id, version, region),
-    ).order_by("-submitted_at", "-pk")[:5])
+    history = LightsailOperation.objects.filter(scope_digest=_scope(account_id, version, region)).order_by(
+        "-submitted_at", "-pk",
+    )
+    recent = list(history[:5])
+    # 结果未知的占位不能被后续其他实例的记录挤出核对入口。
+    unknown = history.filter(active_target__isnull=False, operation_id="", status="Unknown")
+    return [*recent, *unknown.exclude(pk__in=[row.pk for row in recent])]
+
+
+def can_release(row: LightsailOperation) -> bool:
+    return bool(
+        row.scope_digest and row.active_target and not row.operation_id
+        and row.status == "Unknown" and row.reserved_until <= timezone.now()
+    )
+
+
+@retry_sqlite_write
+@transaction.atomic
+def release_unknown(
+    account_id: int, request_id: UUID, *, region: str, version: int, confirm_name: str, operator_id: int,
+) -> None:
+    """只清除已由管理员核对的本地占位。保留原编号和未知状态，永不重放云端写入。"""
+    reserve_sqlite_write(LightsailOperation.objects.filter(pk__isnull=True), "reserved_until")
+    row = LightsailOperation.objects.select_for_update().filter(
+        pk=request_id, scope_digest=_scope(account_id, version, region),
+    ).first()
+    if not row:
+        raise LightsailError("此账号和区域下没有找到该操作，请核对原请求。", 404)
+    if not get_user_model().objects.select_for_update().filter(
+        pk=operator_id, is_active=True, is_staff=True, is_superuser=True,
+    ).exists():
+        raise LightsailError("当前账号无权操作 AWS 光帆。", 403)
+    if not LightsailAccount.objects.select_for_update().filter(pk=account_id, enabled=True, version=version).exists():
+        raise LightsailError(_STALE, 409)
+    if row.instance_name != confirm_name:
+        raise LightsailError("请完整输入原请求中的实例名。", 400)
+    if row.operation_id or row.status != "Unknown":
+        raise LightsailError("已有 AWS 操作编号，请查询原操作状态。", 409)
+    if row.active_target is None:
+        return
+    if not can_release(row) or row.active_target != _digest(account_id, region, confirm_name):
+        raise LightsailError(_BUSY, 409)
+    row.active_target = None
+    row.save(update_fields=["active_target"])
 
 
 @retry_sqlite_write
@@ -208,7 +249,9 @@ def _previous_request(
         return None
     if row.reserved_until > timezone.now():
         raise LightsailError(_BUSY, 409)
-    if row.scope_digest and row.operation_id and row.status in _PENDING:
+    if row.scope_digest and not row.operation_id:
+        raise LightsailError("原请求结果未知。请先在 AWS 控制台核实，再到最近操作中解除占用。", 409)
+    if row.scope_digest and row.status in _PENDING:
         # 改账号名称或更新密钥不能绕过在途保护。只由当前客户端核对，不向新版账号展示旧回执。
         row = _observe(row, account_id, version, client, revision)
         if row.status in _PENDING:

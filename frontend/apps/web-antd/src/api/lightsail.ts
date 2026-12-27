@@ -79,7 +79,9 @@ export type LightsailAction = 'delete' | 'reboot' | 'start' | 'stop';
 
 export interface LightsailOperationRecord extends LightsailOperation {
   action: 'create' | LightsailAction;
+  can_release?: boolean;
   name: string;
+  released?: boolean;
   request_id: string;
   submitted_at: string;
 }
@@ -173,6 +175,22 @@ export function getLightsailOperation(
   return requestBotApi<LightsailOperationRecord>(
     `${path}${scope.account.id}/operations/${encodeURIComponent(requestId)}/`,
     { params: target(scope), signal, timeout: 15_000 },
+  );
+}
+
+export function releaseLightsailOperation(
+  scope: LightsailScope,
+  requestId: string,
+  confirmName: string,
+) {
+  return requestBotApi<undefined>(
+    `${path}${scope.account.id}/operations/${encodeURIComponent(requestId)}/release/`,
+    {
+      data: { ...target(scope), confirm: true, confirm_name: confirmName },
+      method: 'POST',
+      timeout: 15_000,
+    },
+    operationFields,
   );
 }
 

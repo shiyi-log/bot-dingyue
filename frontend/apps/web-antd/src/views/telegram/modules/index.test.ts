@@ -917,7 +917,11 @@ it('菜单、直达和刷新共用模块限制，关闭总览后仍有可达首�
   expect(commerceMenu(['commerce.recharges'], ['recharge'])).toEqual([]);
   expect(
     commerceMenu(['commerce.recharges', 'commerce.orders.read'], ['recharge']),
-  ).toEqual(['/admin/commerce/center', '/admin/commerce/orders']);
+  ).toEqual([
+    '/admin/commerce/center',
+    '/admin/commerce/cdks',
+    '/admin/commerce/orders',
+  ]);
   expect(commerceMenu(['commerce.orders.read'], ['commerce'])).toEqual([]);
   expect(
     createAccessMenus(

@@ -3,6 +3,7 @@
 from rest_framework import serializers
 
 from botcore.lightsail.client import available_regions
+from botcore.lightsail.service import can_release
 from botcore.models import LightsailAccount, LightsailOperation
 
 
@@ -14,10 +15,18 @@ class AccountOutput(serializers.ModelSerializer):
 
 class OperationOutput(serializers.ModelSerializer):
     name = serializers.CharField(source="instance_name", read_only=True)
+    can_release = serializers.SerializerMethodField()
+    released = serializers.SerializerMethodField()
+
+    def get_can_release(self, obj):
+        return can_release(obj)
+
+    def get_released(self, obj):
+        return obj.status == "Unknown" and not obj.operation_id and obj.active_target is None
 
     class Meta:
         model = LightsailOperation
-        fields = ("request_id", "name", "action", "operation_id", "status", "submitted_at")
+        fields = ("request_id", "name", "action", "operation_id", "status", "submitted_at", "can_release", "released")
         read_only_fields = fields
 
 
@@ -66,6 +75,16 @@ class AccountPatch(AccountInput, VersionInput):
 
 class Scope(RegionalInput, VersionInput):
     pass
+
+
+class ReleaseUnknown(Scope):
+    confirm_name = serializers.CharField(max_length=255, trim_whitespace=False)
+    confirm = serializers.BooleanField()
+
+    def validate_confirm(self, value):
+        if self.initial_data.get("confirm") is not True:
+            raise serializers.ValidationError("请确认已核对 AWS 控制台中的实际结果。")
+        return value
 
 
 class Operation(Scope):

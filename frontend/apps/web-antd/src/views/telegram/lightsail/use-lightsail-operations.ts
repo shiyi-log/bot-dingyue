@@ -20,6 +20,14 @@ export function finished({ status }: LightsailOperationRecord) {
   return ['Completed', 'Failed', 'Succeeded'].includes(status);
 }
 
+function unresolved(row: LightsailOperationRecord) {
+  return row.status === 'Unknown' && row.released !== true;
+}
+
+export function canRelease(row: LightsailOperationRecord) {
+  return unresolved(row) && !row.operation_id && row.can_release === true;
+}
+
 const lockPeriod = 120_000;
 const maxAttempts = 12;
 
@@ -38,7 +46,11 @@ export function useLightsailOperations(
   const now = shallowRef(Date.now());
   const lockedNames = computed(() =>
     records.value
-      .filter((row) => !finished(row) && recent(row, now.value))
+      .filter((row) =>
+        row.status === 'Unknown'
+          ? unresolved(row)
+          : !finished(row) && recent(row, now.value),
+      )
       .map((row) => row.name),
   );
 
@@ -53,11 +65,14 @@ export function useLightsailOperations(
     return age >= -lockPeriod && age < lockPeriod;
   }
 
-  // 即使查询暂停或超时，过期记录也不应永久锁住同名实例。
+  // 已有操作编号时，超过两分钟由后端核对云端状态。结果未知须显式解除。
   watch(records, (items, _, cleanup) => {
     now.value = Date.now();
     const release = items
-      .filter((row) => !finished(row) && recent(row, now.value))
+      .filter(
+        (row) =>
+          row.status !== 'Unknown' && !finished(row) && recent(row, now.value),
+      )
       .map((row) =>
         setTimeout(
           () => {
@@ -120,13 +135,15 @@ export function useLightsailOperations(
       // 列表读与结果查询可能逆序返回，已确认的终态不能退回处理中。
       if (previous && finished(previous)) continue;
       if (previous?.operation_id && !row.operation_id) continue;
+      if (previous?.released && row.status === 'Unknown') continue;
       next.set(row.request_id, row);
     }
     records.value = [...next.values()]
       .toSorted(
         (a, b) => Date.parse(b.submitted_at) - Date.parse(a.submitted_at),
       )
-      .slice(0, 5);
+      // 等待人工核对的请求必须可见，不能被最近的五条操作挤出列表。
+      .filter((row, index) => index < 5 || unresolved(row));
   }
 
   function sync(items: LightsailOperationRecord[] = []) {

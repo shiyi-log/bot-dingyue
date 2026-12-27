@@ -409,7 +409,7 @@ Bark 私聊监听、TRONSentinel 采集和测试网领币命令另受「Telegram
 3. 确认「AWS 光帆」网络许可生效，核对操作影响范围。新的云端请求会复核当前许可，已经发出的操作可能继续执行。关闭网络时仍可维护本地凭据。账号和区域切换后重新读取实例，保存账号本身不会验证 IAM 权限。
 4. 新建实例需选择可用区、镜像、兼容的双栈套餐，核对美元月费后提交。使用区域默认密钥对，后台不读取 SSH 私钥。创建将产生真实费用，额外流量、磁盘和静态 IP 等以 AWS 账单为准。对于已有实例，可按当前状态启动、停止、重启或删除。删除前备份重要数据，并在确认框重新输入实例全名。
 5. 「最近操作」展示当前账号版本和区域的最近 5 条记录。页面可见时每 5 秒查询最新一笔进行中的操作，最多 12 次，结束后刷新实例列表。也可以点击「查询结果」按原请求编号查证。更换账号、区域或密钥后不会混用旧记录。
-6. 结果未知时请先在 AWS 控制台核对。确认请求不会自动重发。已受理的操作超过两分钟仍未完成时，后台会在下次操作前复核原结果。**关闭模块、移除账号或停止实例均不会终止 AWS 计费。** 停止再启动后动态公网 IP 可能变化。
+6. 结果未知且没有操作编号时，后台持续阻止同一实例的新操作。先在 AWS 控制台核对原请求、实际状态与费用，确认原请求已经结束或未受理。两分钟后刷新「最近操作」，选择「解除占用」并输入完整实例名。解除仅影响本地占用，不会取消或重发 AWS 操作。原请求编号永久保留。请在改动账号或凭据前处理待核对记录。已受理的操作超过两分钟仍未完成时，后台会在下次操作前复核原结果。**关闭模块、移除账号或停止实例均不会终止 AWS 计费。** 停止再启动后动态公网 IP 可能变化。
 
 建议为每个 AWS 账号使用独立的最小权限 IAM 身份。列表、同名检查和目标复核使用 `lightsail:GetInstances`、`lightsail:GetInstance`。跟踪进度还需 [`lightsail:GetOperation`](https://docs.aws.amazon.com/lightsail/2016-11-28/api-reference/API_GetOperation.html)。创建需要 `lightsail:GetRegions`、`lightsail:GetBlueprints`、`lightsail:GetBundles`、`lightsail:CreateInstances`。按需授权 `lightsail:StartInstance`、`lightsail:StopInstance`、`lightsail:RebootInstance`、`lightsail:DeleteInstance`。后台能管理该凭据在所选区域可见的已有实例。请在 IAM 限定资源访问范围，避免使用根账号密钥。
 

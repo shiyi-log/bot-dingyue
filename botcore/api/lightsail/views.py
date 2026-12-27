@@ -94,3 +94,11 @@ class OperationDetail(LightsailView):
         scope = _validated(serializers.Scope(data=request.query_params))
         row = service.operation_status(account_id, request_id, **scope)
         return Response(serializers.OperationOutput(row).data)
+
+
+class ReleaseUnknown(LightsailView):
+    def post(self, request, account_id, request_id):
+        data = _validated(serializers.ReleaseUnknown(data=request.data))
+        data.pop("confirm")
+        service.release_unknown(account_id, request_id, operator_id=request.user.pk, **data)
+        return Response(status=204)

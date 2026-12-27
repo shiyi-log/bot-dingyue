@@ -80,6 +80,11 @@ class LightsailAPITests(TestCase):
     def lookup(self, request_id, **changes):
         return self.client.get(self.url + f"operations/{request_id}/", {**self.scope, **changes})
 
+    def release(self, request_id, **changes):
+        return self.client.post(self.url + f"operations/{request_id}/release/", {
+            **self.scope, "confirm_name": INSTANCE["name"], "confirm": True, **changes,
+        }, format="json")
+
     def test_only_a_free_name_may_proceed_to_billable_creation(self):
         self.account()
         self.aws.require_available_name.side_effect = LightsailError("存在同名实例。", 409)
@@ -111,7 +116,7 @@ class LightsailAPITests(TestCase):
         self.assertEqual(self.lookup(key).status_code, 409)
         self.assertEqual(LightsailOperation.objects.get().status, "Started")
 
-    def test_late_write_receipt_during_new_preflight_keeps_its_reservation(self):
+    def test_late_write_receipt_prevents_manual_release_and_keeps_its_reservation(self):
         self.account()
         original = str(uuid4())
         self.aws.act.side_effect = LightsailError("模拟超时", 504)
@@ -119,13 +124,11 @@ class LightsailAPITests(TestCase):
         self.assertEqual(self.lookup(original).json()["status"], "Unknown")
         LightsailOperation.objects.filter(pk=original).update(reserved_until=timezone.now() - timedelta(seconds=1))
 
-        def late_receipt(name):
-            LightsailOperation.objects.filter(pk=original).update(
-                operation_id="late", status="Started", reserved_until=timezone.now() + timedelta(minutes=2),
-            )
-            return INSTANCE
-
-        self.aws.instance.side_effect = late_receipt
+        self.assertTrue(self.lookup(original).json()["can_release"])
+        LightsailOperation.objects.filter(pk=original).update(
+            operation_id="late", status="Started", reserved_until=timezone.now() + timedelta(minutes=2),
+        )
+        self.assertEqual(self.release(original).status_code, 409)
         self.assertEqual(self.action().status_code, 409)
         self.aws.act.assert_called_once()
         self.assertEqual(LightsailOperation.objects.get().operation_id, "late")
@@ -194,7 +197,7 @@ class LightsailAPITests(TestCase):
         data = self.client.get(self.url + "instances/", self.scope).json()
         self.assertEqual([row["name"] for row in data["operations"]], [f"web-{i}" for i in range(5, 0, -1)])
         self.assertEqual(set(data["operations"][0]), {
-            "action", "name", "request_id", "operation_id", "status", "submitted_at",
+            "action", "name", "request_id", "operation_id", "status", "submitted_at", "can_release", "released",
         })
         self.assertNotIn("operations", self.client.get(
             self.url + "instances/", {**self.scope, "region": "us-west-2"},
@@ -559,9 +562,42 @@ class LightsailAPITests(TestCase):
         self.aws.act.side_effect = LightsailError("无法确认云端结果，请刷新。")
         self.assertEqual(self.action(request_id=request_id).status_code, 502)
         self.assertEqual(self.action().status_code, 409)
-        # 占用过期只允许人工重新确认后的新请求，旧编号永远不能重放。
+        self.assertEqual(self.release(request_id).status_code, 409)
+        self.assertFalse(self.lookup(request_id).json()["can_release"])
+        # 占位过期仍须先核对原请求，换请求号不会发起第二次云端写入。
         LightsailOperation.objects.filter(pk=request_id).update(reserved_until=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(self.action(request_id=request_id).status_code, 409)
+        self.assertEqual(self.action().status_code, 409)
+        self.assertTrue(self.lookup(request_id).json()["can_release"])
+        self.assertEqual(self.release(request_id, confirm="true").status_code, 400)
+        self.assertEqual(self.release(request_id, confirm_name="other").status_code, 400)
+        self.assertEqual(self.release(request_id, region="us-west-2").status_code, 404)
+        self.assertEqual(self.release(request_id, version=2).status_code, 404)
+        self.assertEqual(self.action().status_code, 409)
+        self.assertEqual(self.release(request_id).status_code, 204)
+        self.assertTrue(self.lookup(request_id).json()["released"])
         self.assertEqual(self.action(request_id=request_id).status_code, 409)
         self.aws.act.assert_called_once()
         self.aws.act.side_effect = None
         self.assertEqual(self.action().status_code, 202)
+        self.assertEqual(self.release(request_id).status_code, 204)
+        self.assertEqual(self.action().status_code, 409)
+        self.assertEqual(self.aws.act.call_count, 2)
+
+    def test_create_unknown_receipt_remains_blocked_and_visible_beyond_recent_five(self):
+        self.account()
+        request_id = str(uuid4())
+        with patch("botcore.lightsail.service._save_result", side_effect=DatabaseError):
+            self.assertEqual(self.create(request_id=request_id).status_code, 503)
+        LightsailOperation.objects.filter(pk=request_id).update(reserved_until=timezone.now() - timedelta(seconds=1))
+        self.assertEqual(self.create().status_code, 409)
+        self.aws.create.assert_called_once()
+        for i in range(6):
+            self.assertEqual(self.create(name=f"node-{i}").status_code, 202)
+        rows = self.client.get(self.url + "instances/", self.scope).json()["operations"]
+        self.assertEqual([r["request_id"] for r in rows if r["can_release"]], [request_id])
+        self.assertEqual(self.create().status_code, 409)
+        self.assertEqual(self.aws.create.call_count, 7)
+        self.aws.reset_mock()
+        self.assertEqual(self.release(request_id, confirm_name="new-node").status_code, 204)
+        self.assertEqual(self.aws.mock_calls, [])
