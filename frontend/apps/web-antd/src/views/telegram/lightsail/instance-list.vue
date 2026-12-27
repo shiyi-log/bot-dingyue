@@ -18,6 +18,7 @@ import { botApiErrorMessage } from '#/api/bot-api-error';
 import {
   actOnLightsailInstance,
   getLightsailInstances,
+  getLocalLightsailOperations,
   isUncertainWrite,
   lightsailRequestId,
   releaseLightsailOperation,
@@ -65,6 +66,7 @@ const actions = {
 
 const rows = shallowRef<LightsailInstance[]>([]);
 const error = shallowRef('');
+const localError = shallowRef('');
 const loading = shallowRef(false);
 const creating = shallowRef(false);
 const releaseTarget = shallowRef<LightsailOperationRecord>();
@@ -98,7 +100,7 @@ let dispatch: Dispatch | undefined;
 let listRequest: AbortController | undefined;
 let reloadOnReturn = false;
 
-async function reload() {
+async function reload(localOnly = false) {
   if (lifetime.signal.aborted) return;
   if (visibility.value !== 'visible') {
     reloadOnReturn = true;
@@ -108,18 +110,39 @@ async function reload() {
   const request = new AbortController();
   listRequest = request;
   loading.value = true;
-  error.value = '';
+  localError.value = '';
   try {
-    const result = await getLightsailInstances(props.scope, request.signal);
+    if (!localOnly) {
+      error.value = '';
+      try {
+        const result = await getLightsailInstances(props.scope, request.signal);
+        if (request.signal.aborted) return;
+        rows.value = result.instances;
+        sync(result.operations);
+        return;
+      } catch (error_) {
+        if (request.signal.aborted) return;
+        rows.value = [];
+        error.value = botApiErrorMessage(
+          error_,
+          '读取实例失败，请检查账号权限或稍后重试。',
+        );
+      }
+    }
+    // 凭据失效后仍可核实和解除本地占用，不再轮询 AWS 操作。
+    stop();
+    const result = await getLocalLightsailOperations(
+      props.scope,
+      request.signal,
+    );
     if (request.signal.aborted) return;
-    rows.value = result.instances;
     sync(result.operations);
+    stop();
   } catch (error_) {
     if (request.signal.aborted) return;
-    rows.value = [];
-    error.value = botApiErrorMessage(
+    localError.value = botApiErrorMessage(
       error_,
-      '读取实例失败，请检查账号权限或稍后重试。',
+      '读取本地操作失败，请刷新重试。',
     );
   } finally {
     if (!request.signal.aborted) loading.value = false;
@@ -170,7 +193,7 @@ function finish(
   creating.value = false;
   saving.value = false;
   notice.value = { type, message };
-  void reload();
+  void reload(!!error.value);
 }
 
 function openRelease(row: LightsailOperationRecord) {
@@ -306,7 +329,7 @@ watch(
       reloadOnReturn = true;
     } else if (state === 'visible' && reloadOnReturn) {
       reloadOnReturn = false;
-      void reload();
+      void reload(!!error.value);
     }
   },
   { flush: 'sync' },
@@ -327,7 +350,7 @@ onBeforeUnmount(() => {
           <Button
             :loading="loading"
             :disabled="saving || creating || !!pending || !!releaseTarget"
-            @click="reload"
+            @click="reload()"
           >
             刷新实例
           </Button>
@@ -430,13 +453,25 @@ onBeforeUnmount(() => {
     </Table>
   </Card>
 
-  <Card v-if="records.length > 0" class="mt-4">
+  <Card v-if="records.length > 0 || error" class="mt-4">
     <template #title>
       <div class="management-toolbar">
         <h2>最近操作</h2>
         <small>{{ scope.account.name }} · {{ scope.region }}</small>
+        <Button
+          v-if="error"
+          :loading="loading"
+          :disabled="saving || !!releaseTarget"
+          @click="reload(true)"
+        >
+          刷新本地记录
+        </Button>
       </div>
     </template>
+    <Alert v-if="localError" :message="localError" type="warning" show-icon />
+    <small v-else-if="error">
+      仅显示本地记录。请先到 AWS 控制台核实，等待期结束后刷新本地记录。
+    </small>
     <ol class="m-0 list-none p-0" aria-label="最近操作">
       <li
         v-for="record in records"
@@ -466,7 +501,7 @@ onBeforeUnmount(() => {
             已解除占用
           </Tag>
           <Button
-            v-else-if="!finished(record)"
+            v-else-if="!error && !finished(record)"
             size="small"
             type="link"
             :loading="checking === record.request_id"
@@ -484,6 +519,7 @@ onBeforeUnmount(() => {
             danger
             :disabled="
               loading ||
+              !!localError ||
               !!checking ||
               saving ||
               creating ||

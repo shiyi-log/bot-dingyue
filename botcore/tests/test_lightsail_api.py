@@ -601,3 +601,25 @@ class LightsailAPITests(TestCase):
         self.aws.reset_mock()
         self.assertEqual(self.release(request_id, confirm_name="new-node").status_code, 204)
         self.assertEqual(self.aws.mock_calls, [])
+
+    def test_account_change_keeps_unknown_request_recoverable_without_cloud_access(self):
+        self.account()
+        request_id = str(uuid4())
+        self.aws.act.side_effect = LightsailError("超时", 504)
+        self.assertEqual(self.action(request_id=request_id).status_code, 504)
+        self.aws.reset_mock()
+        rotation = {"version": 1, "access_key_id": "B" * 20, "secret_access_key": "C" * 40}
+        with override_settings(ENABLE_AWS_LIGHTSAIL_NETWORK=False):
+            for patch_data in ({"version": 1, "enabled": False}, {"version": 1, "name": "新名"}, rotation):
+                self.assertEqual(self.client.patch(self.url, patch_data, format="json").status_code, 409)
+            self.assertEqual(self.client.delete(self.url + "?version=1").status_code, 409)
+            LightsailOperation.objects.filter(pk=request_id).update(reserved_until=timezone.now() - timedelta(seconds=1))
+            url = self.url + "operations/"
+            self.assertEqual(self.client.get(url, {**self.scope, "region": "us-west-2"}).json()["operations"], [])
+            [row] = self.client.get(url, self.scope).json()["operations"]
+            self.assertEqual(row["request_id"], request_id)
+            self.assertTrue(row["can_release"])
+            self.assertEqual(self.release(request_id).status_code, 204)
+            self.assertEqual(self.client.patch(self.url, rotation, format="json").status_code, 200)
+            self.assertEqual(self.client.get(url, self.scope).status_code, 409)
+        self.assertEqual(self.aws.mock_calls, [])

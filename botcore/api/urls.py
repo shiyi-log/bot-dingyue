@@ -80,6 +80,7 @@ urlpatterns = [
     path("lightsail/accounts/<int:account_id>/instances/", lightsail.Instances.as_view(), name="lightsail-instances"),
     path("lightsail/accounts/<int:account_id>/catalog/", lightsail.Catalog.as_view(), name="lightsail-catalog"),
     path("lightsail/accounts/<int:account_id>/actions/", lightsail.Actions.as_view(), name="lightsail-actions"),
+    path("lightsail/accounts/<int:account_id>/operations/", lightsail.Operations.as_view(), name="lightsail-operations"),
     path(
         "lightsail/accounts/<int:account_id>/operations/<uuid:request_id>/",
         lightsail.OperationDetail.as_view(), name="lightsail-operation",

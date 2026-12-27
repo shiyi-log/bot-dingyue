@@ -13,7 +13,7 @@ from django.views.decorators.debug import sensitive_variables
 
 from botcore.crypto import decrypt_text, encrypt_text
 from botcore.db_retry import retry_sqlite_write
-from botcore.lightsail.client import LightsailClient, LightsailError, LightsailOperationFailed
+from botcore.lightsail.client import LightsailClient, LightsailError, LightsailOperationFailed, available_regions
 from botcore.models import LightsailAccount, LightsailOperation
 from botcore.modules import module_enabled
 from botcore.network import lock_network, network_enabled
@@ -31,6 +31,21 @@ _ALLOWED_STATES = {
 }
 
 
+def _lock_account_change(account_id: int, version: int) -> None:
+    """新占位也先锁定账号。结果未知时保留原版本的人工核对入口。"""
+    accounts = LightsailAccount.objects.filter(pk=account_id, version=version)
+    reserve_sqlite_write(accounts, "version")
+    if not accounts.select_for_update().exists():
+        raise LightsailError(_STALE, 409)
+    regions = {_scope(account_id, version, region): region for region in available_regions()}
+    unresolved = LightsailOperation.objects.filter(
+        scope_digest__in=regions.keys(), active_target__isnull=False, operation_id="", status="Unknown",
+    ).values_list("scope_digest", flat=True).first()
+    if unresolved:
+        raise LightsailError(f"请先在 {regions[unresolved]} 核对并解除结果未知的操作，再修改或移除账号。", 409)
+
+
+@retry_sqlite_write
 @sensitive_variables()
 def save_account(data: dict, account_id: int | None = None) -> LightsailAccount:
     fields = data.copy()
@@ -46,6 +61,7 @@ def save_account(data: dict, account_id: int | None = None) -> LightsailAccount:
             if account_id is None:
                 return LightsailAccount.objects.create(**fields)
             version = fields.pop("version")
+            _lock_account_change(account_id, version)
             if not LightsailAccount.objects.filter(pk=account_id, version=version).update(
                 **fields, version=version + 1, updated_at=timezone.now(),
             ):
@@ -55,7 +71,10 @@ def save_account(data: dict, account_id: int | None = None) -> LightsailAccount:
         raise LightsailError("账号名称已被使用，请换一个名称。", 409) from None
 
 
+@retry_sqlite_write
+@transaction.atomic
 def remove_account(account_id: int, version: int) -> None:
+    _lock_account_change(account_id, version)
     deleted, _ = LightsailAccount.objects.filter(pk=account_id, version=version).delete()
     if not deleted:
         raise LightsailError(_STALE, 409)

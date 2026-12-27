@@ -178,6 +178,16 @@ export function getLightsailOperation(
   );
 }
 
+export function getLocalLightsailOperations(
+  scope: LightsailScope,
+  signal?: AbortSignal,
+) {
+  return requestBotApi<{ operations: LightsailOperationRecord[] }>(
+    `${path}${scope.account.id}/operations/`,
+    { params: target(scope), signal, timeout: 15_000 },
+  );
+}
+
 export function releaseLightsailOperation(
   scope: LightsailScope,
   requestId: string,

@@ -655,6 +655,7 @@ it(
       .mockRejectedValueOnce(new Error('模拟加载失败'))
       .mockResolvedValueOnce(directory())
       .mockRejectedValueOnce(new Error('模拟加载失败'))
+      .mockResolvedValueOnce({ data: { operations: [] } })
       .mockResolvedValueOnce(list({ ...instance, state: 'stopped' }));
     mount();
     await click('重试');
@@ -677,6 +678,47 @@ const unknown = (changes: Partial<LightsailOperationRecord> = {}) =>
     submitted_at: new Date(Date.now() - 180_000).toISOString(),
     ...changes,
   });
+
+it(
+  'AWS 认证失败后可刷新本地记录并解除到期占用，全程不再请求 AWS',
+  { timeout: 30_000 },
+  async () => {
+    const row = unknown();
+    const local = (record: LightsailOperationRecord) => ({
+      data: { operations: [record] },
+    });
+    request
+      .mockResolvedValueOnce(directory())
+      .mockRejectedValueOnce({
+        isAxiosError: true,
+        response: { status: 403, data: { detail: 'AWS 凭据无效' } },
+      })
+      .mockResolvedValueOnce(local({ ...row, can_release: false }))
+      .mockResolvedValueOnce(local(row))
+      .mockResolvedValueOnce({ status: 204 })
+      .mockResolvedValueOnce(
+        local({ ...row, can_release: false, released: true }),
+      );
+    mount();
+    await vi.waitFor(() => expect(body()).toContain(row.request_id));
+    expect(body()).toContain('AWS 凭据无效');
+    expect(button('解除占用')).toBeUndefined();
+    expect(button('查询结果')).toBeUndefined();
+    await click('刷新本地记录');
+    await click('解除占用');
+    await input('解除占用实例名称', row.name);
+    await click('确认解除');
+    await vi.waitFor(() => expect(body()).toContain('已解除占用'));
+    expect(writes()).toHaveLength(1);
+    expect(request).toHaveBeenCalledTimes(6);
+    for (const index of [2, 3, 5]) {
+      expect(request.mock.calls[index]![0]).toMatchObject({
+        url: `${path}2/operations/`,
+        params: { region: account.region, version: account.version },
+      });
+    }
+  },
+);
 
 function withOperations(...operations: LightsailOperationRecord[]) {
   return { data: { instances: [instance], operations } };

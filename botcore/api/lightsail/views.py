@@ -89,6 +89,13 @@ class Actions(LightsailView):
         return Response(service.submit(account_id, data, operator_id=request.user.pk), status=202)
 
 
+class Operations(LightsailView):
+    def get(self, request, account_id):
+        scope = _validated(serializers.Scope(data=request.query_params))
+        rows = service.recent_operations(account_id, **scope)
+        return Response({"operations": serializers.OperationOutput(rows, many=True).data})
+
+
 class OperationDetail(LightsailView):
     def get(self, request, account_id, request_id):
         scope = _validated(serializers.Scope(data=request.query_params))
