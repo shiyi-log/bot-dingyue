@@ -77,19 +77,19 @@ class ReadingArticleSerializer(serializers.ModelSerializer):
         return value
 
     def validate(self, attrs):
-        bot = attrs.get("bot") or getattr(self.instance, "bot", None)
-        channel = attrs.get("channel") or getattr(self.instance, "channel", None)
-        if self.instance is not None:
-            if bot.pk != self.instance.bot_id:
+        # 创建和 PUT 的必填关系由 DRF 先校验。PATCH 省略的字段沿用原归属。
+        if self.instance is None:
+            bot_id, channel_id = attrs["bot"].pk, attrs["channel"].pk
+        else:
+            bot_id, channel_id = self.instance.bot_id, self.instance.channel_id
+            if "bot" in attrs and attrs["bot"].pk != bot_id:
                 raise serializers.ValidationError({"bot": "已有文章不能更换机器人，请新建文章。"})
-            if channel.pk != self.instance.channel_id:
+            if "channel" in attrs and attrs["channel"].pk != channel_id:
                 raise serializers.ValidationError({"channel": "已有文章不能更换来源频道，请新建文章。"})
-        if bot is not None and channel is not None and not TelegramGroup.objects.filter(
-            pk=channel.pk, group_type=TelegramGroup.GroupType.CHANNEL,
-        ).exists():
+        if not TelegramGroup.objects.filter(pk=channel_id, group_type=TelegramGroup.GroupType.CHANNEL).exists():
             raise serializers.ValidationError({"channel": "只能选择频道作为文章来源。"})
-        if bot is not None and channel is not None and not TelegramBotGroup.objects.filter(
-            bot=bot, group=channel, group_type=TelegramGroup.GroupType.CHANNEL,
+        if not TelegramBotGroup.objects.filter(
+            bot_id=bot_id, group_id=channel_id, group_type=TelegramGroup.GroupType.CHANNEL,
         ).exists():
             raise serializers.ValidationError({"channel": "该频道尚未被当前机器人记录，不能发布限时阅读文章。"})
         return attrs

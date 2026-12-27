@@ -48,7 +48,10 @@ def grant_article_access(
         raise ValidationError("仅积分层文章支持手工授权，授权只在来源频道生效。")
 
     reader = TelegramUser.objects.select_for_update().get(pk=user)
-    access = grant_reading_access(bot=bot, article=current, user=reader, duration=timedelta(minutes=duration_minutes))
+    access = grant_reading_access(
+        bot=bot, telegram_bot_id=receipt.telegram_bot_id, article=current, user=reader,
+        duration=timedelta(minutes=duration_minutes),
+    )
     receipt.expires_at = access.expires_at
     receipt.save(update_fields=["expires_at"])
     return receipt, False

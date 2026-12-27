@@ -153,6 +153,56 @@ class ReadingConcurrencyTests(TransactionTestCase):
         self.assertIsNone(TelegramReadingShareCard.objects.get(telegram_bot_id=7001).clicked_at)
         self.assertEqual(TelegramReadingReward.objects.get().telegram_bot_id, 7002)
 
+    def test_queued_old_callback_cannot_grant_after_rebinding_and_fresh_share_starts_at_now(self):
+        self._submit(self._share(), self.bot)
+        old_card = TelegramReadingShareCard.objects.get()
+        old_end = self.start + timedelta(days=90)
+        TelegramReadingAccess.objects.create(
+            bot=self.bot, telegram_bot_id=7001, channel=self.channel, user=old_card.sharer,
+            expires_at=old_end, source=TelegramReadingAccess.Source.ADMIN,
+        )
+        queued, resume = Event(), Event()
+
+        def worker():
+            try:
+                stale = TelegramBot.objects.get(pk=self.bot.pk)
+                transport = ReadingTransport()
+                callback = self._click(10)
+                queued.set()
+                self.assertTrue(resume.wait(15))
+                handle_update(callback, transport, stale)
+                return transport.messages
+            finally:
+                connections.close_all()
+
+        # 工作线程已拿到旧机器人与回调，另一个连接先完成换绑，然后才处理队列中的点击。
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(worker)
+            try:
+                self.assertTrue(queued.wait(15))
+                self.bot.telegram_id = 7002
+                self.bot.save(update_fields=["telegram_id"])
+            finally:
+                resume.set()
+            self.assertNotIn(self.article.body, str(pending.result(timeout=15)))
+        self._assert_grants()
+        old_card.refresh_from_db()
+        self.assertIsNone(old_card.clicked_at)
+        self.assertEqual(TelegramReadingAccess.objects.get().expires_at, old_end)
+
+        # 同一读者在同一频道重新分享，当前身份的首笔奖励从现在起算。
+        with patch.object(ReadingTransport, "telegram_bot_id", 7002):
+            self._submit(self._share(), self.bot)
+            texts = self._race(self._click(10), self._click(11))
+        self.assertTrue(all(self.article.body in text for text in texts))
+        self._assert_grants((101, "group-a"))
+        self.assertEqual(TelegramReadingReward.objects.get().telegram_bot_id, 7002)
+        access = TelegramReadingAccess.objects.filter(bot=self.bot, channel=self.channel, user=old_card.sharer)
+        self.assertCountEqual(
+            access.values_list("telegram_bot_id", "expires_at", "source"),
+            [(7001, old_end, "admin"), (7002, self.start + timedelta(hours=1), "share_reward")],
+        )
+
     def test_sharer_and_other_reader_get_separate_private_replies_on_same_card(self):
         self._submit(self._share(), self.bot)
         sharer, other = self._race(self._click(10), self._click(11, 202))

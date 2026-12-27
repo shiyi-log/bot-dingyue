@@ -81,6 +81,30 @@ class ReadingTiersAPITests(TestCase):
         self.assertEqual((article.bot_id, article.channel_id), (self.bot.pk, self.channel.pk))
         self.assertEqual((article.title, article.channel_message_id, article.tier), ("新版", 60, "paid"))
 
+    def test_put_requires_ownership_fields_and_patch_preserves_omitted_values(self):
+        article = TelegramReadingArticle.objects.create(
+            bot=self.bot, channel=self.channel, tier="paid", title="原标题", summary="摘要", body="正文",
+        )
+        url = f"{ARTICLES}{article.pk}/"
+        payload = {
+            "bot": self.bot.pk, "channel": self.channel.pk, "title": "新标题",
+            "summary": "新摘要", "body": "新正文", "tier": "free", "enabled": False,
+        }
+        for missing in ("bot", "channel"):
+            with self.subTest(missing=missing):
+                data = {key: value for key, value in payload.items() if key != missing}
+                response = self.client.put(url, data, format="json")
+                self.assertEqual(response.status_code, 400)
+                self.assertEqual(response.data[missing][0].code, "required")
+                article.refresh_from_db()
+                self.assertEqual((article.title, article.tier, article.enabled), ("原标题", "paid", True))
+
+        response = self.client.patch(url, {"title": "新标题"}, format="json")
+        self.assertEqual(response.status_code, 200)
+        article.refresh_from_db()
+        self.assertEqual((article.bot_id, article.channel_id), (self.bot.pk, self.channel.pk))
+        self.assertEqual((article.title, article.tier), ("新标题", "paid"))
+
     def test_publication_blocks_changes_and_deletion(self):
         article = TelegramReadingArticle.objects.create(
             bot=self.bot, channel=self.channel, title="发布中", publication_started_at=timezone.now(),
