@@ -62,8 +62,8 @@ def worker_commands(*, local_launcher=False, loopback_web=False, with_bot=False,
     tron = networks["tron"][0] and "tron" not in disabled
     commands = set()
     if telegram and "telegram" not in disabled:
-        full_launch = loopback_web or settings.BOT_FULL_LAUNCHER
-        if not local_launcher or version or (full_launch and not with_bot and not with_tron_notifications):
+        # loopback_web 只为兼容旧启动参数保留，监听地址不能赋予完整启动器的行为。
+        if not local_launcher or version or (settings.BOT_FULL_LAUNCHER and not with_bot and not with_tron_notifications):
             commands.update(("run_bot", "process_private_messages", "deliver_tron_notifications"))
         else:
             # 保留旧版定向启动参数。仅通知投递的显式许可不能顺带启用私聊与轮询。
