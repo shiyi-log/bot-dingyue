@@ -42,7 +42,7 @@
 
 首次启动前，由部署者通过受保护的启动环境或参照 [`.env.example`](.env.example) 注入 `SECRET_KEY` 和 `CONFIG_ENCRYPTION_KEY`。正常启动时 Django 会先检查签名和加密密钥，不能依靠登录后录入。新环境可分别用 `openssl rand -hex 32` 生成，已有数据库请保留原加密密钥。Django 默认关闭调试。独立生产部署使用 `DJANGO_ENV=production` 和 `DEBUG=0`。仅在隔离的本机开发环境使用 `DEBUG=1`。
 
-在 Git 检出的仓库根目录运行以下命令，或在 PyCharm 中用项目虚拟环境运行 `run.py`。启动器先执行数据库迁移，再启动 Django、Vite 和网络任务监督进程。**新环境未配置时默认离线，已保存的联网许可继续生效。** 启动前请核对开发库、已启用的机器人及待发队列。有有效凭据时，启动器可直接开始真实轮询和投递。离线调试请按[测试计划](docs/test-plan.md#环境与执行入口)显式关闭全部联网许可。
+在 Git 检出的仓库根目录运行以下命令，或在 PyCharm 中用项目虚拟环境运行 `run.py`。启动器先执行数据库迁移，再启动 Django、Vite 和网络任务监督进程。**完整启动和 Compose 默认联网，单独运行的 Django 管理命令默认离线。** 已保存的许可和显式配置优先。启动前请核对开发库、已启用的机器人及待发队列。模块已开启且凭据有效时，监督进程可直接开始真实轮询和投递。离线调试请按[测试计划](docs/test-plan.md#环境与执行入口)显式关闭全部联网许可。
 
 ```bash
 uv run --locked python run.py
@@ -58,11 +58,11 @@ uv run --locked python run.py
 
 退出后可在当前浏览器切换账号。清空 `BOT_DEV_SUPERUSER` 并重启可恢复普通调试身份。强制登录、生产和托管环境不启用此功能。联网许可仍单独配置，启用网络后完整启动器可能开始实际轮询或投递。
 
-尚未在数据库保存「Telegram Bot API」许可时，支持以下本地启动方式。显式参数会为本次 Web 和监督进程提供相同的网络初始值。
+首次保存「Telegram Bot API」许可前，以下参数可在许可已开启时选择要调度的 Telegram 任务。参数不能覆盖 `ENABLE_TELEGRAM_NETWORK=0`。
 
 - `uv run python run.py --with-bot` 启动轮询与私聊任务，支持非回环地址。
 - `uv run python run.py --with-tron-notifications` 单独启动 Telegram 链上提醒投递，可能处理已有积压。两个参数可以合用。
-- 前后端均绑定回环地址且已开启 Telegram 联网时，不传上述参数即可调度轮询、私聊和 Telegram 链上提醒投递。未保存过许可时可通过 `ENABLE_TELEGRAM_NETWORK=1` 开启。非回环启动如需这两项任务，请显式传入 `--with-bot`。
+- 不传上述参数时，无论前后端是否监听回环地址，均可调度轮询、私聊和 Telegram 链上提醒投递。免登录调试仍仅限符合条件的回环访问。
 
 后台保存过开关后，数据库中的选择优先。明确关闭后，本地参数不能重新放行。开启后还须启用「机器人轮询与投递」。监督进程按模块选择任务，私聊队列全部关闭时仅停止对应进程，TRON 模块关闭时不调度链上提醒。请在「运行设置 → 后台任务」核对各任务状态。同一台机器、同一数据库只由一份监督进程调度，后启动者等待原进程退出后接管。请勿同时手动启动相同的常驻任务。
 
@@ -377,7 +377,8 @@ uv run python manage.py import_tron_redis
 | 实时 U 价 | 按需读取公开 C2C 行情 | `ENABLE_USDT_PRICE_NETWORK` |
 | +888 价格监听 | 按需取价与到价提醒 | `ENABLE_PRICE_888_NETWORK` |
 
-- **确认配置来源。** 八项外部网络及 Telegram 手动登录与会话检查均默认关闭。首次保存前可显式设置对应的环境变量为 `0` 关闭，设为 `1` 开启。两项行情变量未设置时继承 `ENABLE_TELEGRAM_NETWORK`，手动登录未保存时继承 `ENABLE_TELEGRAM_ACCOUNT_NETWORK`。各项保存后以数据库值为准，明确关闭的选择不会被环境变量或启动参数覆盖。
+- **核对启动方式。** 未配置时，`run.py`、`./scripts/start-dev.sh` 和 Compose 默认开启八项外部网络及 Telegram 手动登录与会话检查。单独运行 `manage.py` 命令（包括 `supervise_network_workers`）时默认关闭这些许可。
+- **确认配置来源。** 每项许可优先采用数据库已保存的值。未保存时按进程环境、`.env` 和启动方式的默认值依次取值，`0` 关闭，`1` 开启。两项行情变量未设置时继承 `ENABLE_TELEGRAM_NETWORK`，手动登录未保存时继承 `ENABLE_TELEGRAM_ACCOUNT_NETWORK`。启动器不会把默认值写入数据库。
 - **核对实际状态。** 页面可见时约每 5 秒刷新一次。查看「后台任务状态」中的最近心跳、等待条件或错误。超过 60 秒没有进展，或相关开关、节点版本变化后尚未收到新心跳时，不再按原状态判定就绪。AWS 和行情按需调用，请通过网络状态接口核对最近成功和异常时间。开关已开启不代表任务已运行，任务正常也不能证明对方已收到消息。
 - **核对影响范围。** 恢复 Telegram 前核对未取消的待发及发送中消息，必要时先取消积压。关闭 TRON 前核对有效期内的待到账订单。保存时版本或需确认的数量变化会返回 `409`，刷新后重新确认。超时或响应丢失也先刷新核对，不要重复提交。
 - **保护连接信息。** 「节点与通知参数」可分别保存交易池、SMTP、邮件目标和 Webhook 目标。新值使用应用密钥加密。节点 URL、API Key、SMTP 用户名、密码、发件邮箱与接收目标只写。更换交易池节点时重新填写或明确清除原密钥，更换 SMTP 主机或端口时重填身份和发件邮箱。初次保存前可继承原部署参数，明确清空一组后不会恢复旧环境值。不要把凭据或绑定码放入日志和工单。
@@ -431,7 +432,7 @@ Bark 私聊监听、TRONSentinel 采集和测试网领币命令另受「Telegram
 
 轮询进程持久化更新处理和回复进度。重放不会重复增加用户、群组或成员计数，部分发送失败时会继续处理尚未确认的回复。超时或进程中断可能使 Telegram 已接收的那一条回复再次发送。状态、保存周期和失败语义见[后端 API 契约](docs/backend-api.md#runtime-boundaries)。
 
-机器人令牌使用 `CONFIG_ENCRYPTION_KEY` 加密。所有环境必须设置 `SECRET_KEY`，关闭 `DEBUG` 时同时要求 `CONFIG_ENCRYPTION_KEY`。显式开启 `DEBUG` 的开发环境可在缺少 `CONFIG_ENCRYPTION_KEY` 时按旧规则从 `SECRET_KEY` 派生。TRON API Key 可在“运行设置”中录入，或使用配置的环境变量作为兜底。独立命令与完整启动器使用相同的许可。请先在环境或独立配置库中显式开启所需网络。以下是各命令的独立用法。运行前先确认没有监督进程负责相同任务。
+机器人令牌使用 `CONFIG_ENCRYPTION_KEY` 加密。所有环境必须设置 `SECRET_KEY`，关闭 `DEBUG` 时同时要求 `CONFIG_ENCRYPTION_KEY`。显式开启 `DEBUG` 的开发环境可在缺少 `CONFIG_ENCRYPTION_KEY` 时按旧规则从 `SECRET_KEY` 派生。TRON API Key 可在“运行设置”中录入，或使用配置的环境变量作为兜底。以下命令独立运行时默认离线。请先核对数据库保存的许可，并为尚未配置的任务显式开启所需网络。运行前先确认没有监督进程负责相同任务。
 
 `SECRET_KEY` 管理 Django 签名，`CONFIG_ENCRYPTION_KEY` 管理已保存的令牌和账号凭据。若数据库原来使用 `SECRET_KEY` 派生加密密钥，先将**原签名密钥的精确值**配置为 `CONFIG_ENCRYPTION_KEY`，确认旧凭据可读取后再独立更换 `SECRET_KEY`。恢复数据库时保留与密文对应的 `CONFIG_ENCRYPTION_KEY`。更换加密密钥时，需安全地重新加密或重新录入对应的凭据。
 

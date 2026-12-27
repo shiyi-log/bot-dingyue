@@ -158,12 +158,9 @@ if is_loopback_host "${BACKEND_HOST}" && is_loopback_host "${FRONTEND_HOST}"; th
   # Vite 代理保留前端 Host，Django 还需要接受直接访问的后端地址。
   loopback_hosts="${BACKEND_HOST},${frontend_url_host}"
 fi
-# 旧版显式参数只为本次启动提供默认值。Web 与监督器读取相同默认值，已保存的开关优先。
-if ((WITH_BOT || WITH_TRON_NOTIFICATIONS)); then
-  export ENABLE_TELEGRAM_NETWORK=1
-fi
+# 只给完整启动的 Web 和监督器提供联网初值。旧参数仅筛选任务，不能覆盖显式关闭。
 # 已保存的连接由下次整组启动读取，避免 Django 单独重载后与后台任务使用不同的连接。
-DJANGO_SETTINGS_MODULE="${web_settings}" BOT_LOCAL_SUPPORT_SETTINGS="${LOOPBACK_WEB}" BOT_DEV_LOOPBACK_HOSTS="${loopback_hosts}" \
+BOT_FULL_LAUNCHER=1 DJANGO_SETTINGS_MODULE="${web_settings}" BOT_LOCAL_SUPPORT_SETTINGS="${LOOPBACK_WEB}" BOT_DEV_LOOPBACK_HOSTS="${loopback_hosts}" \
   "${PYTHON[@]}" -u manage.py runserver "${BACKEND_HOST}:${BACKEND_PORT}" --noreload &
 pids+=("$!")
 services+=(Django)
@@ -198,7 +195,7 @@ if ((WITH_TRON_NOTIFICATIONS)); then worker_options+=(--with-tron-notifications)
 runtime_log INFO launcher.supervisor_starting '正在启动网络任务监督进程，按联网许可和模块配置调度。'
 # 监督器独占启动组。各业务命令由监督器另建进程组，监督器意外退出时由组长负责清理。
 set -m
-"${PYTHON[@]}" -u manage.py supervise_network_workers "${worker_options[@]}" &
+BOT_FULL_LAUNCHER=1 "${PYTHON[@]}" -u manage.py supervise_network_workers "${worker_options[@]}" &
 network_pid=$!
 set +m
 pids+=("${network_pid}")

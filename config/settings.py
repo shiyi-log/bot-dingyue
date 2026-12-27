@@ -17,7 +17,15 @@ from config.runtime_connections import (
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 _connection_env = {name: os.environ.get(name) for name in ("DATABASE_URL", "TRON_REDIS_URL", "REDIS_URL")}
+# 只有完整启动器给 Web 和监督器设置此进程标记。独立命令不能从 .env 意外继承启动模式。
+BOT_FULL_LAUNCHER = os.environ.get("BOT_FULL_LAUNCHER") == "1"
 load_dotenv(BASE_DIR / ".env", override=False)
+# 启动标记只供本次进程识别。子任务继承最终的许可值，不再自行决定启动模式。
+os.environ.pop("BOT_FULL_LAUNCHER", None)
+if BOT_FULL_LAUNCHER:
+    # 等 .env 加载后只补缺省值，工作进程继承同一环境。两项行情仍跟随 Telegram 的开关。
+    for _source in ("TELEGRAM", "TELEGRAM_ACCOUNT", "TRON", "AWS_LIGHTSAIL", "BARK", "PRIVATE_NOTICE"):
+        os.environ.setdefault(f"ENABLE_{_source}_NETWORK", "1")
 # Django 自动重载子进程会继承环境。只留调用方传入的连接值，子进程自行读取 .env。
 _connection_dotenv = {name: os.environ.pop(name, "") for name, value in _connection_env.items() if value is None}
 

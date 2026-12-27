@@ -3,6 +3,7 @@
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
+from io import StringIO
 from pathlib import Path
 from runpy import run_path
 from threading import Barrier, Event
@@ -48,9 +49,41 @@ class NetworkDefaultTests(TestCase):
         # 光帆和 +888 在 Django 启动时取值，其他开关在读取许可时取值。
         config = run_path(str(Path(__file__).resolve().parents[2] / "config" / "settings.py"))
         return override_settings(
+            BOT_FULL_LAUNCHER=config["BOT_FULL_LAUNCHER"],
             ENABLE_AWS_LIGHTSAIL_NETWORK=config["ENABLE_AWS_LIGHTSAIL_NETWORK"],
             ENABLE_PRICE_888_NETWORK=config["ENABLE_PRICE_888_NETWORK"],
         )
+
+    def test_full_launcher_defaults_to_online_except_persisted_opt_outs(self):
+        with patch.dict(os.environ, BOT_FULL_LAUNCHER="1"), self.startup_flags():
+            self.assertEqual(network_snapshot(), {key: (True, 0) for key in NETWORKS})
+            self.assertTrue(module_enabled(ACCOUNT_LOGIN_MODULE))
+            self.assertNotIn("BOT_FULL_LAUNCHER", os.environ)
+            for loopback in (True, False):
+                commands = supervisor.worker_commands(local_launcher=True, loopback_web=loopback)
+                self.assertTrue({"run_bot", "process_private_messages", "monitor_tron", "scan_tron_blocks"} <= commands)
+            NetworkSwitch.objects.create(key="telegram", enabled=False)
+            NetworkSwitch.objects.create(key="tron", enabled=False)
+            commands = supervisor.worker_commands(local_launcher=True, loopback_web=True, with_bot=True)
+            self.assertFalse({"run_bot", "process_private_messages", "monitor_tron", "scan_tron_blocks"} & commands)
+        self.assertNotIn("ENABLE_TELEGRAM_NETWORK", os.environ)
+
+    def test_full_launcher_respects_environment_before_dotenv_and_task_flags(self):
+        from dotenv import load_dotenv
+
+        def synthetic_config(*args, **kwargs):
+            return load_dotenv(stream=StringIO(
+                "ENABLE_TELEGRAM_NETWORK=0\nENABLE_AWS_LIGHTSAIL_NETWORK=0\nENABLE_TRON_NETWORK=1\n"
+            ), **kwargs)
+
+        with patch.dict(os.environ, BOT_FULL_LAUNCHER="1", ENABLE_TRON_NETWORK="0"):
+            os.environ.pop("PYTHON_DOTENV_DISABLED")
+            with patch("dotenv.load_dotenv", synthetic_config), self.startup_flags():
+                for key in ("telegram", "tron", "usdt_price", "price_888", "aws_lightsail"):
+                    self.assertFalse(network_enabled(key), key)
+                self.assertTrue(network_enabled("telegram_account"))
+                commands = supervisor.worker_commands(local_launcher=True, with_bot=True, with_tron_notifications=True)
+                self.assertFalse({"run_bot", "deliver_tron_notifications", "monitor_tron", "scan_tron_blocks"} & commands)
 
     def test_empty_environment_defaults_off_and_saved_off_overrides_explicit_enable(self):
         with self.startup_flags():
