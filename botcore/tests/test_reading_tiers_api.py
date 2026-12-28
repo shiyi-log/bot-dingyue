@@ -66,11 +66,13 @@ class ReadingTiersAPITests(TestCase):
         )
         url = f"{ARTICLES}{article.pk}/"
         data = {"bot": self.bot.pk, "channel": self.channel.pk, "title": "新版", "summary": "摘要", "body": "全文"}
+        data["expected_updated_at"] = article.updated_at.isoformat()
         for method in (self.client.patch, self.client.put):
             with self.subTest(method=method.__name__):
                 saved = method(url, data, format="json")
                 self.assertEqual(saved.status_code, 200, saved.data)
                 self.assertEqual(saved.data["tier"], "paid")
+                data["expected_updated_at"] = saved.data["updated_at"]
                 for changes in (
                     {"bot": self.other.pk}, {"channel": channel.pk}, {"bot": self.other.pk, "channel": channel.pk},
                 ):
@@ -87,6 +89,7 @@ class ReadingTiersAPITests(TestCase):
         )
         url = f"{ARTICLES}{article.pk}/"
         payload = {
+            "expected_updated_at": article.updated_at.isoformat(),
             "bot": self.bot.pk, "channel": self.channel.pk, "title": "新标题",
             "summary": "新摘要", "body": "新正文", "tier": "free", "enabled": False,
         }
@@ -99,7 +102,9 @@ class ReadingTiersAPITests(TestCase):
                 article.refresh_from_db()
                 self.assertEqual((article.title, article.tier, article.enabled), ("原标题", "paid", True))
 
-        response = self.client.patch(url, {"title": "新标题"}, format="json")
+        response = self.client.patch(url, {
+            "title": "新标题", "expected_updated_at": article.updated_at.isoformat(),
+        }, format="json")
         self.assertEqual(response.status_code, 200)
         article.refresh_from_db()
         self.assertEqual((article.bot_id, article.channel_id), (self.bot.pk, self.channel.pk))
@@ -111,7 +116,9 @@ class ReadingTiersAPITests(TestCase):
         )
         url = f"{ARTICLES}{article.pk}/"
         for method in (self.client.patch, self.client.put, self.client.delete):
-            response = method(url, {"enabled": False}, format="json")
+            response = method(url, {
+                "enabled": False, "expected_updated_at": article.updated_at.isoformat(),
+            }, format="json")
             self.assertEqual(response.status_code, 409)
             self.assertIn("正在发布", response.data["detail"])
         article.refresh_from_db()
@@ -136,7 +143,10 @@ class ReadingTiersAPITests(TestCase):
         response = self.client.delete(url)
         self.assertEqual(response.status_code, 409)
         self.assertIn("已有分享奖励", response.data["detail"])
-        self.assertEqual(self.client.patch(url, {"enabled": False}, format="json").status_code, 200)
+        disabled = self.client.patch(url, {
+            "enabled": False, "expected_updated_at": article.updated_at.isoformat(),
+        }, format="json")
+        self.assertEqual(disabled.status_code, 200)
         article.refresh_from_db()
         self.assertFalse(article.enabled)
         self.assertTrue(TelegramReadingReward.objects.filter(pk=reward.pk, card=card).exists())
@@ -157,19 +167,29 @@ class ReadingTiersAPITests(TestCase):
         self.assertEqual(response.status_code, 201, response.data)
         self.assertEqual(response.data["tier"], "points")
         url = f"{ARTICLES}{response.data['id']}/"
-        grant = {"request_id": str(uuid4()), "user": self.reader.pk, "duration_minutes": 10}
+        grant = {
+            "request_id": str(uuid4()), "user": self.reader.pk, "duration_minutes": 10,
+            "expected_telegram_bot_id": str(self.bot.telegram_id),
+        }
+        version = response.data["updated_at"]
         for tier in ("free", "paid"):
             with self.subTest(tier=tier):
-                self.assertEqual(self.client.patch(url, {"tier": tier}, format="json").data["tier"], tier)
-                updated = self.client.patch(url, {"title": "修改标题"}, format="json")
+                changed = self.client.patch(url, {"tier": tier, "expected_updated_at": version}, format="json")
+                self.assertEqual(changed.data["tier"], tier)
+                updated = self.client.patch(url, {
+                    "title": "修改标题", "expected_updated_at": changed.data["updated_at"],
+                }, format="json")
+                version = updated.data["updated_at"]
                 self.assertEqual(updated.data["tier"], tier)
                 self.assertEqual(self.client.post(url + "grant/", grant, format="json").status_code, 400)
                 self.assertFalse(TelegramReadingAccess.objects.exists())
-        self.assertEqual(self.client.patch(url, {"tier": "unknown"}, format="json").status_code, 400)
+        invalid = self.client.patch(url, {"tier": "unknown", "expected_updated_at": version}, format="json")
+        self.assertEqual(invalid.status_code, 400)
+        self.assertIn("tier", invalid.data)
         self.assertEqual(TelegramReadingArticle.objects.get().tier, "paid")
         self.assertEqual(self.client.get(ARTICLES, {"tier": "paid"}).data["count"], 1)
         self.assertEqual(self.client.get(ARTICLES, {"tier": "points"}).data["count"], 0)
-        self.client.patch(url, {"tier": "points"}, format="json")
+        self.client.patch(url, {"tier": "points", "expected_updated_at": version}, format="json")
         self.assertEqual(self.client.post(url + "grant/", grant, format="json").status_code, 200)
         access = TelegramReadingAccess.objects.filter(bot=self.bot, user=self.reader, channel=self.channel)
         self.assertTrue(access.exists())
@@ -177,7 +197,7 @@ class ReadingTiersAPITests(TestCase):
     def test_grant_replay_returns_original_expiry_and_conflicts_with_changed_intent(self):
         article = TelegramReadingArticle.objects.create(bot=self.bot, channel=self.channel)
         url = f"{ARTICLES}{article.pk}/grant/"
-        intent = {"user": self.reader.pk, "duration_minutes": 10}
+        intent = {"user": self.reader.pk, "duration_minutes": 10, "expected_telegram_bot_id": str(self.bot.telegram_id)}
         for extra in ({}, {"request_id": "invalid"}, {"request_id": 1}):
             response = self.client.post(url, {**intent, **extra}, format="json")
             self.assertEqual(response.status_code, 400)
@@ -205,10 +225,38 @@ class ReadingTiersAPITests(TestCase):
         self.assertEqual(TelegramReadingAccess.objects.get().expires_at, expires + timedelta(minutes=10))
         self.assertEqual(ReadingGrantReceipt.objects.count(), 2)
 
+    def test_first_grant_from_an_old_window_cannot_follow_a_rebound_bot(self):
+        article = TelegramReadingArticle.objects.create(bot=self.bot, channel=self.channel)
+        url = f"{ARTICLES}{article.pk}/grant/"
+        intent = {"request_id": str(uuid4()), "user": self.reader.pk, "duration_minutes": 75}
+        old = {**intent, "expected_telegram_bot_id": str(self.bot.telegram_id)}
+        TelegramBot.objects.filter(pk=self.bot.pk).update(telegram_id=9007199254740993)
+        self.assertEqual(self.client.post(url, old, format="json").status_code, 409)
+        self.assertEqual(self.client.post(url, intent, format="json").status_code, 400)
+        self.assertFalse(ReadingGrantReceipt.objects.exists())
+        self.assertFalse(TelegramReadingAccess.objects.exists())
+        current = {**intent, "expected_telegram_bot_id": "9007199254740993"}
+        accepted = self.client.post(url, current, format="json")
+        self.assertEqual(accepted.status_code, 200, accepted.data)
+        self.assertEqual(accepted.data["request_id"], intent["request_id"])
+        self.assertFalse(accepted.data["replayed"])
+        receipt = ReadingGrantReceipt.objects.get()
+        self.assertEqual(receipt.telegram_bot_id, 9007199254740993)
+        self.assertEqual(receipt.duration_minutes, 75)
+        # 同一编号只可按成功时的机器人身份重试。
+        self.assertEqual(self.client.post(url, old, format="json").status_code, 409)
+        repeated = self.client.post(url, current, format="json")
+        self.assertEqual(repeated.status_code, 200)
+        self.assertTrue(repeated.data["replayed"])
+        self.assertEqual(TelegramReadingAccess.objects.get().expires_at, receipt.expires_at)
+
     def test_grant_requires_a_current_bot_identity_and_existing_reader(self):
         article = TelegramReadingArticle.objects.create(bot=self.bot, channel=self.channel)
         url = f"{ARTICLES}{article.pk}/grant/"
-        data = {"request_id": str(uuid4()), "user": self.reader.pk, "duration_minutes": 10}
+        data = {
+            "request_id": str(uuid4()), "user": self.reader.pk, "duration_minutes": 10,
+            "expected_telegram_bot_id": str(self.bot.telegram_id),
+        }
         self.assertEqual(self.client.post(url, {**data, "user": 999999}, format="json").status_code, 404)
         TelegramBot.objects.filter(pk=self.bot.pk).update(telegram_id=None)
         self.assertEqual(self.client.post(url, data, format="json").status_code, 409)

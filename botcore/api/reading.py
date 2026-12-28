@@ -32,6 +32,8 @@ from botcore.reading.services import (
     MAX_CARD_HOURS,
     PublicationConflict,
     PublicationUnknown,
+    next_article_version,
+    public_summary,
     publication_busy,
     publish_article,
     reading_settings,
@@ -57,8 +59,41 @@ def _reading_bot(request, *, lock: bool = False) -> TelegramBot:
     return generics.get_object_or_404(bots)
 
 
+class ReadingArticleConflict(APIException):
+    status_code = status.HTTP_409_CONFLICT
+    default_detail = "文章已变更，请刷新后重新核对。"
+
+
+class ReadingArticleVersionSerializer(serializers.Serializer):
+    # 独立校验，PATCH 的 partial=True 不能豁免版本字段。
+    expected_updated_at = serializers.DateTimeField(
+        input_formats=("%Y-%m-%dT%H:%M:%S.%f%z", "%Y-%m-%dT%H:%M:%S%z"),
+    )
+
+    def validate_expected_updated_at(self, value):
+        if value != self.instance.updated_at:
+            raise ReadingArticleConflict()
+        return value
+
+
+class ReadingPublicationSerializer(ReadingArticleVersionSerializer):
+    expected_telegram_bot_id = TelegramIdField(min_value=1, max_value=MAX_TELEGRAM_IDENTIFIER)
+    expected_channel_telegram_id = TelegramIdField(min_value=-MAX_TELEGRAM_IDENTIFIER, max_value=-1)
+
+    def validate_expected_telegram_bot_id(self, value):
+        if value != self.instance.bot.telegram_id:
+            raise ReadingArticleConflict("机器人身份已变更，请刷新后重新核对。")
+        return value
+
+    def validate_expected_channel_telegram_id(self, value):
+        if value != self.instance.channel.telegram_id:
+            raise ReadingArticleConflict("目标频道已变更，请刷新后重新核对。")
+        return value
+
+
 class ReadingArticleSerializer(serializers.ModelSerializer):
     bot_name = serializers.CharField(source="bot.name", read_only=True)
+    public_summary = serializers.SerializerMethodField()
     channel_title = serializers.CharField(source="channel.title", read_only=True)
     channel_telegram_id = TelegramIdField(source="channel.telegram_id", read_only=True)
 
@@ -66,10 +101,13 @@ class ReadingArticleSerializer(serializers.ModelSerializer):
         model = TelegramReadingArticle
         fields = [
             "id", "public_id", "bot", "bot_name", "channel", "channel_title", "channel_telegram_id",
-            "channel_message_id", "title", "summary", "body", "tier", "enabled", "published_at",
+            "channel_message_id", "title", "summary", "public_summary", "body", "tier", "enabled", "published_at",
             "created_at", "updated_at",
         ]
         read_only_fields = ["public_id", "channel_message_id", "published_at", "created_at", "updated_at"]
+
+    def get_public_summary(self, obj):
+        return public_summary(obj)
 
     def validate_channel(self, value):
         if value.group_type != TelegramGroup.GroupType.CHANNEL:
@@ -96,9 +134,11 @@ class ReadingArticleSerializer(serializers.ModelSerializer):
 
     def update(self, instance, validated_data):
         # 编辑只写客户端声明的字段，保留发布状态、频道消息编号和旧客户端未提交的层级。
-        for field, value in validated_data.items():
-            setattr(instance, field, value)
-        instance.save(update_fields=[*validated_data, "updated_at"])
+        if not TelegramReadingArticle.objects.filter(pk=instance.pk, updated_at=instance.updated_at).update(
+            **validated_data, updated_at=next_article_version(instance),
+        ):
+            raise ReadingArticleConflict()
+        instance.refresh_from_db()
         return instance
 
 
@@ -163,6 +203,7 @@ class ReadingRewardSerializer(serializers.ModelSerializer):
 
 
 class ReadingGrantSerializer(serializers.Serializer):
+    expected_telegram_bot_id = TelegramIdField(min_value=1, max_value=MAX_TELEGRAM_IDENTIFIER)
     request_id = serializers.UUIDField()
     user = serializers.IntegerField(min_value=1, max_value=MAX_TELEGRAM_IDENTIFIER)
     duration_minutes = serializers.IntegerField(min_value=1, max_value=525600)
@@ -171,11 +212,6 @@ class ReadingGrantSerializer(serializers.Serializer):
         if not isinstance(self.initial_data["request_id"], str):
             raise serializers.ValidationError("请提交 UUID 格式的授权请求编号。")
         return value
-
-
-class ReadingPublicationBusy(APIException):
-    status_code = status.HTTP_409_CONFLICT
-    default_detail = "文章正在发布，请稍后再试。"
 
 
 class TelegramReadingArticleViewSet(viewsets.ModelViewSet):
@@ -197,15 +233,15 @@ class TelegramReadingArticleViewSet(viewsets.ModelViewSet):
         article = generics.get_object_or_404(articles.select_for_update(), pk=self.kwargs["pk"])
         self.check_object_permissions(self.request, article)
         if publication_busy(article):
-            raise ReadingPublicationBusy()
+            raise ReadingArticleConflict("文章正在发布，请稍后再试。")
         return article
 
     @retry_sqlite_write
     @transaction.atomic
     def update(self, request, *args, **kwargs):
-        serializer = self.get_serializer(
-            self._locked_article(), data=request.data, partial=kwargs.get("partial", False),
-        )
+        article = self._locked_article()
+        ReadingArticleVersionSerializer(article, data=request.data).is_valid(raise_exception=True)
+        serializer = self.get_serializer(article, data=request.data, partial=kwargs.get("partial", False))
         serializer.is_valid(raise_exception=True)
         self.perform_update(serializer)
         return Response(serializer.data)
@@ -222,6 +258,7 @@ class TelegramReadingArticleViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=["post"])
     def publish(self, request, pk=None):
         article = self.get_object()
+        ReadingPublicationSerializer(article, data=request.data).is_valid(raise_exception=True)
         try:
             article = publish_article(article)
         except PublicationConflict as exc:
@@ -244,8 +281,15 @@ class TelegramReadingArticleViewSet(viewsets.ModelViewSet):
         article = self.get_object()
         serializer = ReadingGrantSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)
+        data = serializer.validated_data
         try:
-            receipt, replayed = grant_article_access(article, **serializer.validated_data)
+            receipt, replayed = grant_article_access(
+                article,
+                expected_telegram_bot_id=data["expected_telegram_bot_id"],
+                request_id=data["request_id"],
+                user=data["user"],
+                duration_minutes=data["duration_minutes"],
+            )
         except (TelegramBot.DoesNotExist, TelegramReadingArticle.DoesNotExist, TelegramUser.DoesNotExist):
             raise NotFound("机器人、文章或用户不存在。") from None
         except DjangoValidationError as exc:

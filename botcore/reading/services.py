@@ -10,14 +10,15 @@ from django.db import DatabaseError, transaction
 from django.db.models import Q
 from django.utils import timezone
 
+from botcore.bot.identity import enabled_binding
 from botcore.bot.transport import (
     MAX_TELEGRAM_IDENTIFIER, TelegramBotAPITransport, TelegramCredentialsRejected,
     TelegramNetworkDisabled, TelegramReplyRejected, TelegramTransport, is_valid_update_id,
+    telegram_bot_id_from_token,
 )
 from botcore.db_retry import retry_sqlite_write
 from botcore.models import (
     TelegramBot,
-    TelegramBotGroup,
     TelegramGroup,
     TelegramReadingAccess,
     TelegramReadingArticle,
@@ -111,7 +112,7 @@ def article_reply_markup(article: TelegramReadingArticle) -> dict[str, Any]:
     }
 
 
-def _public_summary(article: TelegramReadingArticle, suffix: str = "") -> str:
+def public_summary(article: TelegramReadingArticle, suffix: str = "") -> str:
     text = f"{article.title}\n\n{article.summary}"
     limit = TELEGRAM_TEXT_LIMIT - telegram_text_length(suffix)
     if telegram_text_length(text) > limit:
@@ -141,7 +142,7 @@ def inline_results(bot: TelegramBot, query: str, chat_type: str = "") -> list[di
             "id": f"{INLINE_RESULT_PREFIX}{_article_key(article)}:{target_type}",
             "title": article.title,
             "description": "限时阅读文章",
-            "input_message_content": {"message_text": _public_summary(article)},
+            "input_message_content": {"message_text": public_summary(article)},
             "reply_markup": article_reply_markup(article),
         })
     return result
@@ -346,7 +347,7 @@ def _preview(article: TelegramReadingArticle, chat_id: int, hint: str) -> dict:
     else:
         markup["inline_keyboard"].append([{"text": "阅读订阅", "callback_data": "rp:subscribe"}])
     return {
-        "chat_id": chat_id, "text": _public_summary(article, f"\n\n{hint}"),
+        "chat_id": chat_id, "text": public_summary(article, f"\n\n{hint}"),
         "reply_markup": markup, "reading_preview": True,
     }
 
@@ -427,6 +428,11 @@ class PublicationUnknown(Exception):
     """发帖结果无法确认，必须先核对目标频道。"""
 
 
+def next_article_version(article: TelegramReadingArticle, now: datetime | None = None) -> datetime:
+    # 即使时钟回拨或同一微秒内连续写入，已确认过的版本也不能再用。
+    return max(now or timezone.now(), article.updated_at + timedelta(microseconds=1))
+
+
 def publication_busy(article: TelegramReadingArticle) -> bool:
     started = article.publication_started_at
     return started is not None and started > timezone.now() - PUBLICATION_WINDOW
@@ -443,49 +449,85 @@ def _claim_publication(article: TelegramReadingArticle, started: datetime) -> bo
 
 
 @retry_sqlite_write
-def _finish_publication(article_id: int, started: datetime, **result) -> bool:
+def _finish_publication(article: TelegramReadingArticle, started: datetime, **result) -> bool:
+    # 超时后允许重新编辑。迟到的回执只能写回原草稿和原发布占位。
     return bool(TelegramReadingArticle.objects.filter(
-        pk=article_id, publication_started_at=started,
+        pk=article.pk, updated_at=article.updated_at, publication_started_at=started,
     ).update(publication_started_at=None, **result))
+
+
+def _publication_permitted(article: TelegramReadingArticle, token: str, started: datetime | None = None) -> bool:
+    # 领取前与实际发出 HTTP 请求前复核，快速停启或换绑也会撤销旧请求。
+    bot = article.bot
+    # 频道资料和机器人关联可以在文章版本不变时更新，两次核对都要检查原目标。
+    bindings = enabled_binding(bot).filter(
+        telegram_id=bot.telegram_id,
+        groups__group_id=article.channel_id, groups__group_type=TelegramGroup.GroupType.CHANNEL,
+        groups__group__telegram_id=article.channel.telegram_id,
+        groups__group__group_type=TelegramGroup.GroupType.CHANNEL,
+    )
+    if started is not None:
+        # 进程挂起超过五分钟后，文章可能已被编辑或由另一请求重新领取。
+        if started <= timezone.now() - PUBLICATION_WINDOW:
+            raise PublicationConflict("发布已超时，请核对频道并刷新。")
+        bindings = bindings.filter(
+            reading_articles__pk=article.pk, reading_articles__enabled=True,
+            reading_articles__updated_at=article.updated_at, reading_articles__publication_started_at=started,
+            reading_articles__channel_id=article.channel_id,
+            reading_articles__channel_message_id=article.channel_message_id,
+        )
+    try:
+        current = bindings.first()
+    except DatabaseError:
+        raise TelegramNetworkDisabled("暂时无法核对机器人状态，已暂停发布。") from None
+    if current is None or current.resolve_token() != token:
+        raise PublicationConflict("发布状态、机器人配置或目标频道已变更，请刷新后重新核对。")
+    return True
 
 
 def publish_article(article: TelegramReadingArticle) -> TelegramReadingArticle:
     """通过 Bot API 只发布摘要和按钮，全文不写入频道。"""
-    if not TelegramBotGroup.objects.filter(
-        bot=article.bot, group=article.channel, group_type=TelegramGroup.GroupType.CHANNEL,
-    ).exists():
-        raise ValueError("该频道尚未被当前机器人记录。")
-    token = article.bot.resolve_token()
+    bot = article.bot
+    if not bot.enabled:
+        raise PublicationConflict("机器人已停用，请刷新后重新核对。")
+    token = bot.resolve_token()
     if not token:
         raise ValueError("机器人没有可用令牌。")
+    if not is_valid_update_id(bot.telegram_id) or telegram_bot_id_from_token(token) != bot.telegram_id:
+        raise PublicationConflict("机器人身份与令牌不一致，请核对机器人配置。")
+
+    _publication_permitted(article, token)
     transport = TelegramBotAPITransport(token)
-    text = _public_summary(article)
+    text = public_summary(article)
     markup = article_reply_markup(article)
     started = timezone.now()
     if not _claim_publication(article, started):
         raise PublicationConflict("文章已变更、已停用或正在发布，请先核对频道并刷新。")
     # 网络请求在自动提交的条件写入之后，数据库重试绝不能重放外发。
+    transport.polling_permitted = lambda: _publication_permitted(article, token, started)
     message_id = article.channel_message_id
     try:
         if message_id:
             transport.edit_message_text(article.channel.telegram_id, message_id, text, markup)
         else:
             message_id = transport.send_message_with_id(article.channel.telegram_id, text, markup)
-    except (TelegramCredentialsRejected, TelegramNetworkDisabled, TelegramReplyRejected):
-        _finish_publication(article.pk, started)
+    except (PublicationConflict, TelegramCredentialsRejected, TelegramNetworkDisabled, TelegramReplyRejected):
+        _finish_publication(article, started)
         raise
     except (OSError, RuntimeError, ValueError) as exc:
         # 超时可能已经发帖，保留五分钟的发布占位，禁止立即重发。
         raise PublicationUnknown from exc
     now = timezone.now()
+    version = next_article_version(article, now)
     try:
         if not _finish_publication(
-            article.pk, started, channel_message_id=message_id, published_at=now, updated_at=now,
+            article, started, channel_message_id=message_id, published_at=now, updated_at=version,
         ):
             raise PublicationUnknown
     except DatabaseError as exc:
         raise PublicationUnknown from exc
     article.channel_message_id = message_id
-    article.updated_at = article.published_at = now
+    article.updated_at = version
+    article.published_at = now
     article.publication_started_at = None
     return article
