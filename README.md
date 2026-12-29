@@ -711,7 +711,7 @@ pnpm --filter @vben/web-antd build
 
 `.github/workflows/ci.yml` 在向 `main` 推送、提交拉取请求或手动触发时使用 GitHub 托管的 `ubuntu-latest` Runner 运行三项检查。
 
-- Django SQLite 检查使用 Python 3.12，执行 `botcore.tests`、发行工具测试、托管部署测试、系统检查和迁移漂移检查。
+- Django SQLite 检查使用 Python 3.12，执行 [S3 制品传输离线测试](docs/fuwu-release.md#本地验证)、`botcore.tests`、发行工具测试、托管部署测试、系统检查和迁移漂移检查。
 - Django MySQL 检查使用 MySQL 8.4，执行迁移、数据库系统检查和 `botcore.tests`。
 - Vben 检查使用仓库指定的 Node 22.22.0 和 pnpm 10.33.0，执行冻结锁文件安装、类型检查、管理流程和表单定向测试及生产构建。
 

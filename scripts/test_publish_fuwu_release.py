@@ -231,5 +231,49 @@ class GitHubAdapterTests(unittest.TestCase):
         self.assertEqual(command[-1], str(Path(PACKAGE).absolute()))
 
 
+class ReleaseWorkflowTests(unittest.TestCase):
+    def test_publish_receives_the_producer_key_and_digest(self):
+        github = Path(__file__).resolve().parents[1] / ".github"
+        action = (github / "actions/s3-artifact/action.yml").read_text()
+        ci = (github / "workflows/ci.yml").read_text()
+        publish = (github / "workflows/fuwu-release.yml").read_text().split("\n  publish:\n")[1]
+        for output, field, arg in (("artifact-id", "artifact_key", "artifact-ids"),
+                                   ("artifact-sha256", "artifact_sha256", "expected-sha256")):
+            self.assertIn("value: ${{ steps.transfer.outputs." + output + " }}", action)
+            self.assertIn(field + ": ${{ steps.archive.outputs." + output + " }}", ci)
+            self.assertIn("value: ${{ jobs.release-frontend.outputs." + field + " }}", ci)
+            self.assertIn(arg + ": ${{ needs.validate.outputs." + field + " }}", publish)
+
+    def test_oidc_is_only_available_to_the_main_release_job(self):
+        workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
+        ci = (workflows / "ci.yml").read_text()
+        ordinary, release = ci.split("\n  release-frontend:\n")
+        self.assertNotIn("id-token:", ordinary)
+        self.assertIn("steps: &frontend_steps", ordinary)
+        self.assertIn("if: github.job == 'release-frontend'\n        uses: ./.github/actions/s3-artifact", ordinary)
+        self.assertIn("steps: *frontend_steps", release)
+        self.assertEqual(ci.count("id-token: write"), 1)
+        gate = release.split("    if: >-\n", 1)[1].split("    permissions:", 1)[0]
+        self.assertEqual(" ".join(gate.split()), (
+            "inputs.release_version != '' && github.event_name == 'workflow_dispatch' && "
+            "github.repository == 'shiyi-work/bot-dingyue' && github.ref == 'refs/heads/main' && "
+            "github.workflow_ref == 'shiyi-work/bot-dingyue/.github/workflows/fuwu-release.yml@refs/heads/main'"
+        ))
+        caller = (workflows / "fuwu-release.yml").read_text()
+        self.assertIn("release_version: ${{ inputs.version }}", caller)
+        self.assertIn("needs: validate", caller)
+        self.assertIn("operation: download", caller)
+        self.assertIn("if: ${{ !inputs.release_version }}", ordinary)
+        validate, publish = caller.split("\n  publish:\n")
+        caller_gate = validate.split("    if: &release_gate >-\n", 1)[1].split("    uses:", 1)[0]
+        self.assertEqual(" ".join(caller_gate.split()), " ".join(gate.split()).replace(
+            "inputs.release_version", "inputs.version",
+        ))
+        self.assertIn("    if: *release_gate\n", publish)
+        self.assertEqual(caller.count("id-token: write"), 2)
+        self.assertIn("id-token: write", validate)
+        self.assertIn("id-token: write", publish)
+
+
 if __name__ == "__main__":
     unittest.main()
