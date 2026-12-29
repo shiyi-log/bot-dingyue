@@ -45,7 +45,7 @@ class Transfer(unittest.TestCase):
         self.store = Store()
         context = patch.dict(os.environ, GITHUB_OUTPUT=str(self.folder / "outputs"),
                              GITHUB_SHA="a" * 40, GITHUB_RUN_ATTEMPT="1",
-                             ARTIFACT_DAYS="7", ARTIFACT_LEVEL="0", ARTIFACT_MISSING="error",
+                             ARTIFACT_DAYS="7", ARTIFACT_LEVEL="0",
                              ARTIFACT_NAME="app", ARTIFACT_MERGE="false",
                              ARTIFACT_PATTERN="", ARTIFACT_ID="",
                              ARTIFACT_PATH=str(self.source))
@@ -117,6 +117,18 @@ class Transfer(unittest.TestCase):
                     with self.assertRaises(FileNotFoundError):
                         self.send()
                     self.assertFalse(self.store.objects)
+
+    def test_empty_release_never_produces_an_artifact(self):
+        for paths in ("", "   \n", str(self.source)):
+            with self.subTest(paths=paths):
+                os.environ["ARTIFACT_PATH"] = paths
+                with self.assertRaises(FileNotFoundError):
+                    self.send()
+                self.assertFalse(self.store.objects)
+                self.assertFalse(Path(os.environ["GITHUB_OUTPUT"]).exists())
+        with self.assertRaises(FileNotFoundError):
+            self.receive()
+        self.assertFalse(self.dest.exists())
 
     def test_relative_destination_and_existing_output(self):
         (self.source / "file").write_text("ok")

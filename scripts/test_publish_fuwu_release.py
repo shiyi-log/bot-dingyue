@@ -252,7 +252,15 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertIn("needs: validate", caller)
         self.assertIn("operation: download", caller)
         self.assertIn("if: ${{ !inputs.release_version }}", ordinary)
-        self.assertIn("if: github.repository == 'shiyi-work/bot-dingyue' && github.ref == 'refs/heads/main'", caller)
+        validate, publish = caller.split("\n  publish:\n")
+        caller_gate = validate.split("    if: &release_gate >-\n", 1)[1].split("    uses:", 1)[0]
+        self.assertEqual(" ".join(caller_gate.split()), " ".join(gate.split()).replace(
+            "inputs.release_version", "inputs.version",
+        ))
+        self.assertIn("    if: *release_gate\n", publish)
+        self.assertEqual(caller.count("id-token: write"), 2)
+        self.assertIn("id-token: write", validate)
+        self.assertIn("id-token: write", publish)
 
 
 if __name__ == "__main__":

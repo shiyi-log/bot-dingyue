@@ -31,7 +31,7 @@ def member_parts(name):
     return parts
 
 
-def files(paths, *, required=False):
+def files(paths):
     selected, roots = set(), []
     for line in paths.splitlines():
         if not line.strip():
@@ -54,10 +54,9 @@ def files(paths, *, required=False):
                     raise ValueError("File leaves artifact root")
                 selected.add(f)
                 matched = True
-        if matched:
-            roots.append(base)
-        elif required:
+        if not matched:
             raise FileNotFoundError("No matching files for an artifact input")
+        roots.append(base)
     if selected:
         root = Path(os.path.commonpath(roots))
         for f in sorted(selected):
@@ -88,15 +87,10 @@ def upload(s3, bucket, prefix, tmp):
     archive = tmp / "artifact.zip"
     method = zipfile.ZIP_DEFLATED if level else zipfile.ZIP_STORED
     with zipfile.ZipFile(archive, "w", method, compresslevel=level) as z:
-        for f, relative in files(env["ARTIFACT_PATH"], required=env["ARTIFACT_MISSING"] == "error"):
+        for f, relative in files(env["ARTIFACT_PATH"]):
             z.write(f, relative)
         if not z.namelist():
-            policy = env["ARTIFACT_MISSING"]
-            if policy == "error":
-                raise FileNotFoundError("No matching artifact files")
-            if policy != "ignore":
-                print("::warning::No matching artifact files")
-            return
+            raise FileNotFoundError("No matching artifact files")
     sha = digest(archive)
     metadata = {"sha256": sha, "revision": env["GITHUB_SHA"]}
     s3.upload_file(str(archive), bucket, key, ExtraArgs={

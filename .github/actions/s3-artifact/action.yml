@@ -22,9 +22,6 @@ inputs:
   merge-multiple:
     description: Extract into one directory
     default: 'false'
-  if-no-files-found:
-    description: error, warn or ignore
-    default: warn
   retention-days:
     description: S3 lifecycle period in days
     default: '7'
@@ -97,7 +94,6 @@ runs:
         ARTIFACT_ID: ${{ inputs.artifact-ids }}
         ARTIFACT_PATTERN: ${{ inputs.pattern }}
         ARTIFACT_MERGE: ${{ inputs.merge-multiple }}
-        ARTIFACT_MISSING: ${{ inputs.if-no-files-found }}
         ARTIFACT_DAYS: ${{ inputs.retention-days }}
         ARTIFACT_LEVEL: ${{ inputs.compression-level }}
         AWS_ACCESS_KEY_ID: ${{ steps.oidc.outputs.aws-access-key-id }}

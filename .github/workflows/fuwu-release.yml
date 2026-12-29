@@ -21,7 +21,10 @@ jobs:
       contents: read
       id-token: write
     name: Validate and package the selected main revision
-    if: github.repository == 'shiyi-work/bot-dingyue' && github.ref == 'refs/heads/main' && inputs.version != ''
+    if: &release_gate >-
+      inputs.version != '' && github.event_name == 'workflow_dispatch' &&
+      github.repository == 'shiyi-work/bot-dingyue' && github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'shiyi-work/bot-dingyue/.github/workflows/fuwu-release.yml@refs/heads/main'
     uses: ./.github/workflows/ci.yml
     with:
       release_version: ${{ inputs.version }}
@@ -29,9 +32,7 @@ jobs:
   publish:
     name: Publish bot-dingyue assets on GitHub
     needs: validate
-    if: >-
-      inputs.version != '' && github.event_name == 'workflow_dispatch' &&
-      github.repository == 'shiyi-work/bot-dingyue' && github.ref == 'refs/heads/main'
+    if: *release_gate
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
