@@ -5,7 +5,7 @@ inputs:
     description: Use the Python 3.12 binary in an existing pinned container
     default: ''
   operation:
-    description: upload, download or check-new
+    description: upload or download
     required: true
   name:
     description: Artifact name

@@ -86,6 +86,29 @@ class Transfer(unittest.TestCase):
         self.receive()
         self.assertEqual(sorted(f.name for f in self.dest.iterdir()), ["amd64", "arm64"])
 
+    def test_same_member_is_isolated_by_artifact_unless_merged(self):
+        member = Path("dist/app.js")
+        (self.source / member.parent).mkdir()
+        for label in ("bin-amd64", "bin-arm64"):
+            (self.source / member).write_text(label)
+            os.environ["ARTIFACT_NAME"] = label
+            self.send()
+        os.environ.update(ARTIFACT_NAME="", ARTIFACT_PATTERN="bin-*")
+        self.receive()
+        for label in ("bin-amd64", "bin-arm64"):
+            self.assertEqual((self.dest / label / member).read_text(), label)
+
+        self.dest = self.folder / "merged"
+        os.environ["ARTIFACT_MERGE"] = "true"
+        with self.assertRaisesRegex(ValueError, "duplicate output path"):
+            self.receive()
+        self.assertEqual((self.dest / member).read_text(), "bin-amd64")
+
+    def test_unknown_operation_is_rejected_before_loading_the_sdk(self):
+        with patch.dict(os.environ, {"ARTIFACT_OP": "check-new"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "Invalid artifact operation"):
+                transfer.main()
+
     def test_missing_and_mismatch(self):
         with self.assertRaises(FileNotFoundError):
             self.send()

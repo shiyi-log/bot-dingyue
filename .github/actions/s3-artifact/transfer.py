@@ -172,6 +172,9 @@ def download(s3, bucket, prefix, tmp):
 
 
 def main():
+    operation = {"upload": upload, "download": download}.get(env["ARTIFACT_OP"])
+    if operation is None:
+        raise ValueError("Invalid artifact operation")
     sys.path.insert(0, env["ARTIFACT_LIB"])
     import boto3
     from botocore.config import Config
@@ -181,21 +184,9 @@ def main():
                       config=Config(retries={"mode": "standard", "max_attempts": 4}))
     protect_writes(s3)
     bucket = env["ARTIFACT_BUCKET"]
-    repo = "v1/" + env["GITHUB_REPOSITORY_ID"] + "/"
-    prefix = repo + env["GITHUB_RUN_ID"] + "/"
-    op = env["ARTIFACT_OP"]
-    if op not in ("upload", "download", "check-new"):
-        raise ValueError("Invalid artifact operation")
-    if op == "check-new":
-        # Only used inside the serialized, single-build release workflow.
-        # Retry its failed publisher; never rebuild an already stored bundle.
-        suffix = "/" + check_name(env["ARTIFACT_NAME"]) + ".zip"
-        for key in keys(s3, bucket, repo):
-            if key.endswith(suffix):
-                raise RuntimeError(f"Bundle already exists, re-run the failed jobs of run {key.split('/')[2]}")
-        return
+    prefix = "v1/" + env["GITHUB_REPOSITORY_ID"] + "/" + env["GITHUB_RUN_ID"] + "/"
     with tempfile.TemporaryDirectory(dir=env["RUNNER_TEMP"]) as folder:
-        {"upload": upload, "download": download}[op](s3, bucket, prefix, Path(folder))
+        operation(s3, bucket, prefix, Path(folder))
 
 
 if __name__ == "__main__":
