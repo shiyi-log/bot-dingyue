@@ -47,6 +47,9 @@ jobs:
       - name: Install locked Python dependencies
         run: uv sync --locked
 
+      - name: Test S3 artifact transfers offline
+        run: uv run --no-sync python -m unittest discover -s .github/actions/s3-artifact -p 'test_transfer.py' -v -b
+
       - name: Configure temporary Django keys
         run: >-
           uv run --no-sync python -c 'import secrets; print("SECRET_KEY=" + secrets.token_hex(32)); print("CONFIG_ENCRYPTION_KEY=" + secrets.token_hex(32))'

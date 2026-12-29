@@ -10,13 +10,16 @@
 2. 两个仓库相互独立。向个人仓库推送功能分支后，将同一候选提交推送到组织仓库的同名功能分支，核对两个分支的完整 SHA 相同。从组织功能分支向组织 `main` 提交 PR。
 3. 完成独立 Codex 审查、PR Agent 审查和组织 PR 的 CI 检查，再按分支保护规则合并。候选或基线有变更时重新核验。读取实际合并提交，确认组织 `main` 的 CI 通过，快进本地 `main`，清理已完整合入且没有其他用途的功能分支。
 
+## 分支同步与制品交接前置条件
+
+- 继续已有 PR 时先核对组织功能分支、个人同名分支和 PR 头提交。检查待发送的全部提交和文件。个人分支缺失时，获准推送后从已核实的候选提交创建。已有分支只允许快进。发现分叉或远端新增提交时先停下复核。
+- 确认三个仓库变量均可用于发行作业。按[仓库的 OIDC 主体格式](https://docs.github.com/en/actions/reference/security/oidc)核对角色信任，匹配组织仓库和 `main` 分支。启用不可变主体时，`sub` 包含组织和仓库的固定 ID。
+- 核对私有桶区域、仓库专属前缀的列举、带标签写入和读取权限。确认桶的[生命周期规则](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-filters.html)按 `retention=7` 设置七天过期。上传步骤只写标签。
+- 真实交接需要记录工作流运行编号、尝试号和提交 SHA。核对上传、下载使用的对象键及 SHA-256，确认下载内容的提交与发布提交一致。仅重试发布时可以读取同次运行较早尝试的制品。
+
 ## 发布和核验
 
-在[组织发行工作流](https://github.com/shiyi-work/bot-dingyue/actions/workflows/fuwu-release.yml)选择 `main`，输入与提交中 `pyproject.toml` 相符的三段单数字版本。发布 `v0.1.0` 时可运行以下命令。
-
-```bash
-gh workflow run fuwu-release.yml --repo shiyi-work/bot-dingyue --ref main -f version=0.1.0
-```
+[组织发行工作流](https://github.com/shiyi-work/bot-dingyue/actions/workflows/fuwu-release.yml)校验成功后会直接公开发布。仅在获准正式发行时选择 `main`，输入与 `pyproject.toml` 相符、尚未使用的三段单数字版本。不要用已发布版本试跑。
 
 核对工作流的提交 SHA 与获准发布的合并提交一致。工作流执行 Django、MySQL 和 Vben 检查，打包已测试的代码和同一提交的前端产物。发布任务核验标签、文件大小及 SHA-256，将草稿转为正式版并标记为 Latest。下载以下三个附件核对结果。
 
@@ -34,7 +37,10 @@ gh workflow run fuwu-release.yml --repo shiyi-work/bot-dingyue --ref main -f ver
 
 ## 本地验证
 
+`Django offline checks` 在生成临时密钥前用内存存储和临时目录运行传输测试。无需 AWS 凭据。普通 PR 跳过发行构建，离线测试无法验证真实 OIDC 换证及 S3 读写。
+
 ```bash
+uv run --no-sync python -m unittest discover -s .github/actions/s3-artifact -p 'test_transfer.py' -v -b
 uv run --no-sync python -m unittest discover -s scripts -p 'test_*fuwu_release.py'
 actionlint .github/workflows/ci.yml .github/workflows/fuwu-release.yml
 ```
