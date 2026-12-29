@@ -31,7 +31,7 @@ def member_parts(name):
     return parts
 
 
-def files(paths):
+def files(paths, *, required=False):
     selected, roots = set(), []
     for line in paths.splitlines():
         if not line.strip():
@@ -41,7 +41,7 @@ def files(paths):
             raise ValueError("Only filename globs are supported")
         wildcard = glob.has_magic(path.name)
         base = path if not wildcard and path.is_dir() else path.parent
-        roots.append(base)
+        matched = False
         for item in base.glob(path.name) if wildcard else [path]:
             if item.is_symlink():
                 raise ValueError("Symlink input is not allowed")
@@ -53,6 +53,11 @@ def files(paths):
                 if not f.resolve().is_relative_to(base.resolve()):
                     raise ValueError("File leaves artifact root")
                 selected.add(f)
+                matched = True
+        if matched:
+            roots.append(base)
+        elif required:
+            raise FileNotFoundError("No matching files for an artifact input")
     if selected:
         root = Path(os.path.commonpath(roots))
         for f in sorted(selected):
@@ -83,7 +88,7 @@ def upload(s3, bucket, prefix, tmp):
     archive = tmp / "artifact.zip"
     method = zipfile.ZIP_DEFLATED if level else zipfile.ZIP_STORED
     with zipfile.ZipFile(archive, "w", method, compresslevel=level) as z:
-        for f, relative in files(env["ARTIFACT_PATH"]):
+        for f, relative in files(env["ARTIFACT_PATH"], required=env["ARTIFACT_MISSING"] == "error"):
             z.write(f, relative)
         if not z.namelist():
             policy = env["ARTIFACT_MISSING"]
@@ -132,6 +137,8 @@ def extract(archive, root, written):
         raise ValueError("Refusing symlink extraction root")
     root = root.resolve()
     with zipfile.ZipFile(archive) as z:
+        if not z.infolist():
+            raise ValueError("Empty artifact archive")
         for entry in z.infolist():
             # Producers write regular file entries only.
             if entry.is_dir() or (entry.external_attr >> 16) & 0o170000 == 0o120000:
@@ -141,7 +148,7 @@ def extract(archive, root, written):
             if target.resolve() != target or target in written:
                 raise ValueError("Linked or duplicate output path")
             target.parent.mkdir(parents=True, exist_ok=True)
-            with z.open(entry) as src, target.open("wb") as dst:
+            with z.open(entry) as src, target.open("xb") as dst:
                 shutil.copyfileobj(src, dst)
             written.add(target)
 
@@ -155,20 +162,28 @@ def download(s3, bucket, prefix, tmp):
     dest = Path(env["ARTIFACT_PATH"])
     if dest.is_symlink():
         raise ValueError("Refusing symlink destination")
+    dest = dest.resolve()
+    if dest.exists():
+        raise FileExistsError("Artifact destination already exists")
     flat = bool(name or exact or env["ARTIFACT_MERGE"].lower() == "true")
-    written = set()
-    for label, key in objects.items():
-        archive = tmp / "artifact.zip"
-        info = s3.head_object(Bucket=bucket, Key=key).get("Metadata") or {}
-        if not re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")):
-            raise ValueError("Missing or invalid SHA-256 metadata")
-        if info.get("revision") != env["GITHUB_SHA"]:
-            raise ValueError("Artifact revision mismatch")
-        s3.download_file(bucket, key, str(archive))
-        if digest(archive) != info.get("sha256"):
-            raise ValueError("Artifact checksum mismatch")
-        extract(archive, dest if flat else dest / label, written)
-        print("Verified " + key)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    # 在目标目录同一文件系统内暂存，全部验证成功后再一次性提交。
+    with tempfile.TemporaryDirectory(dir=dest.parent) as folder:
+        staged = Path(folder) / "output"
+        written = set()
+        for label, key in objects.items():
+            archive = tmp / "artifact.zip"
+            info = s3.head_object(Bucket=bucket, Key=key).get("Metadata") or {}
+            if not re.fullmatch(r"[a-f0-9]{64}", info.get("sha256", "")):
+                raise ValueError("Missing or invalid SHA-256 metadata")
+            if info.get("revision") != env["GITHUB_SHA"]:
+                raise ValueError("Artifact revision mismatch")
+            s3.download_file(bucket, key, str(archive))
+            if digest(archive) != info.get("sha256"):
+                raise ValueError("Artifact checksum mismatch")
+            extract(archive, staged if flat else staged / label, written)
+            print("Verified " + key)
+        staged.rename(dest)
 
 
 def main():

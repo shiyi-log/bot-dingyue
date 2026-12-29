@@ -11,7 +11,7 @@ inputs:
     description: Artifact name
     default: ''
   path:
-    description: Upload paths (one per line) or extraction directory
+    description: Upload paths (one per line) or a new destination directory for downloads
     default: ''
   pattern:
     description: Glob for selecting multiple artifacts

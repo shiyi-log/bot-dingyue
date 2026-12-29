@@ -1,4 +1,5 @@
 """Offline checks. Run python -m unittest discover -s .github/actions/s3-artifact."""
+from contextlib import chdir
 import os
 from pathlib import Path
 import tempfile
@@ -102,7 +103,49 @@ class Transfer(unittest.TestCase):
         os.environ["ARTIFACT_MERGE"] = "true"
         with self.assertRaisesRegex(ValueError, "duplicate output path"):
             self.receive()
-        self.assertEqual((self.dest / member).read_text(), "bin-amd64")
+        self.assertFalse(self.dest.exists())
+
+    def test_partial_input_is_an_error_even_if_another_path_matched(self):
+        good = self.source / "good"
+        good.write_bytes(b"ok")
+        empty = self.source / "empty"
+        empty.mkdir()
+        for missing in ("missing.txt", "missing-dir/", "*.absent", "empty", "missing/*.zip"):
+            for first in ("", f"{good}\n"):
+                with self.subTest(missing=missing, mixed=bool(first)):
+                    os.environ["ARTIFACT_PATH"] = first + str(self.source / missing)
+                    with self.assertRaises(FileNotFoundError):
+                        self.send()
+                    self.assertFalse(self.store.objects)
+
+    def test_relative_destination_and_existing_output(self):
+        (self.source / "file").write_text("ok")
+        self.send()
+        with chdir(self.folder):
+            self.dest = Path("nested/output")
+            self.receive()
+            self.assertEqual((self.dest / "file").read_text(), "ok")
+            (self.dest / "file").write_text("keep")
+            with self.assertRaises(FileExistsError):
+                self.receive()
+            self.assertEqual((self.dest / "file").read_text(), "keep")
+
+    def test_failed_second_download_leaves_no_partial_output_and_can_retry(self):
+        for name in ("one", "two"):
+            (self.source / "file").write_text(name)
+            os.environ["ARTIFACT_NAME"] = name
+            self.send()
+        os.environ.update(ARTIFACT_NAME="", ARTIFACT_PATTERN="*")
+        key = self.prefix + "1/two.zip"
+        valid, meta = self.store.objects[key]
+        self.store.objects[key] = (b"truncated", meta)
+        with self.assertRaisesRegex(ValueError, "checksum"):
+            self.receive()
+        self.assertFalse(self.dest.exists())
+        self.store.objects[key] = (valid, meta)
+        self.receive()
+        for name in ("one", "two"):
+            self.assertEqual((self.dest / name / "file").read_text(), name)
 
     def test_unknown_operation_is_rejected_before_loading_the_sdk(self):
         with patch.dict(os.environ, {"ARTIFACT_OP": "check-new"}, clear=True):
@@ -121,6 +164,11 @@ class Transfer(unittest.TestCase):
             self.assertFalse(self.dest.exists())
 
     def test_reject_paths(self):
+        empty = self.folder / "empty.zip"
+        with zipfile.ZipFile(empty, "w"):
+            pass
+        with self.assertRaisesRegex(ValueError, "Empty artifact"):
+            transfer.extract(empty, self.dest, set())
         for name in ("../x", "/x", "x/../y", "x\\y", "c:bad"):
             archive = self.folder / "bad.zip"
             with zipfile.ZipFile(archive, "w") as z:
