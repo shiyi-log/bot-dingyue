@@ -17,7 +17,7 @@
 - 确认三个仓库变量均可用于发行作业。按[仓库的 OIDC 主体格式](https://docs.github.com/en/actions/reference/security/oidc)核对角色信任，匹配组织仓库和 `main` 分支。启用不可变主体时，`sub` 包含组织和仓库的固定 ID。
 - 核对私有桶区域、仓库专属前缀的列举、带标签写入、读取和中止分段上传权限。核实已完成对象的[生命周期规则](https://docs.aws.amazon.com/AmazonS3/latest/userguide/intro-lifecycle-filters.html)按 `retention=7` 设置七天过期。工作流仅写标签，不配置桶规则。
 - 单独核对[未完成分段上传的清理规则](https://docs.aws.amazon.com/AmazonS3/latest/userguide/mpu-abort-incomplete-mpu-lifecycle-config.html)。检查 `AbortIncompleteMultipartUpload` 已启用，范围覆盖本仓库的对象前缀，不使用标签筛选。记录从上传开始计算的清理天数，核对隔离环境中断上传后的清理证据，避免残留分段持续计费。缺少配置或证据时记录为待核验。
-- 真实交接需要记录工作流运行编号、尝试号和提交 SHA。核对上传、下载使用的对象键及 SHA-256，确认下载内容的提交与发布提交一致。仅重试发布时可以读取同次运行较早尝试的制品。
+- 真实交接需要记录工作流运行编号、尝试号和提交 SHA。上传作业将原始对象键及上传前计算的 ZIP SHA-256 通过 GitHub Actions 输出传给发布作业。核对发布作业使用的键、摘要和提交。仅重试发布时也只能读取原构建指定的对象。输出缺失或校验不符时停止，不按名称改取其他对象。
 
 ## 发布和核验
 

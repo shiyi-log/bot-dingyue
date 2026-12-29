@@ -232,6 +232,18 @@ class GitHubAdapterTests(unittest.TestCase):
 
 
 class ReleaseWorkflowTests(unittest.TestCase):
+    def test_publish_receives_the_producer_key_and_digest(self):
+        github = Path(__file__).resolve().parents[1] / ".github"
+        action = (github / "actions/s3-artifact/action.yml").read_text()
+        ci = (github / "workflows/ci.yml").read_text()
+        publish = (github / "workflows/fuwu-release.yml").read_text().split("\n  publish:\n")[1]
+        for output, field, arg in (("artifact-id", "artifact_key", "artifact-ids"),
+                                   ("artifact-sha256", "artifact_sha256", "expected-sha256")):
+            self.assertIn("value: ${{ steps.transfer.outputs." + output + " }}", action)
+            self.assertIn(field + ": ${{ steps.archive.outputs." + output + " }}", ci)
+            self.assertIn("value: ${{ jobs.release-frontend.outputs." + field + " }}", ci)
+            self.assertIn(arg + ": ${{ needs.validate.outputs." + field + " }}", publish)
+
     def test_oidc_is_only_available_to_the_main_release_job(self):
         workflows = Path(__file__).resolve().parents[1] / ".github/workflows"
         ci = (workflows / "ci.yml").read_text()

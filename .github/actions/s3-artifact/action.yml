@@ -19,6 +19,9 @@ inputs:
   artifact-ids:
     description: Exact object key returned by a producer in this run
     default: ''
+  expected-sha256:
+    description: SHA-256 from the producing step, required for a named download
+    default: ''
   merge-multiple:
     description: Extract into one directory
     default: 'false'
@@ -41,6 +44,9 @@ outputs:
   artifact-id:
     description: Run and attempt specific S3 key
     value: ${{ steps.transfer.outputs.artifact-id }}
+  artifact-sha256:
+    description: SHA-256 of the archive computed by the producer
+    value: ${{ steps.transfer.outputs.artifact-sha256 }}
 runs:
   using: composite
   steps:
@@ -92,6 +98,7 @@ runs:
         ARTIFACT_NAME: ${{ inputs.name }}
         ARTIFACT_PATH: ${{ inputs.path }}
         ARTIFACT_ID: ${{ inputs.artifact-ids }}
+        ARTIFACT_SHA256: ${{ inputs.expected-sha256 }}
         ARTIFACT_PATTERN: ${{ inputs.pattern }}
         ARTIFACT_MERGE: ${{ inputs.merge-multiple }}
         ARTIFACT_DAYS: ${{ inputs.retention-days }}

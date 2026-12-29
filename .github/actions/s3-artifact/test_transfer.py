@@ -47,17 +47,50 @@ class Transfer(unittest.TestCase):
                              GITHUB_SHA="a" * 40, GITHUB_RUN_ATTEMPT="1",
                              ARTIFACT_DAYS="7", ARTIFACT_LEVEL="0",
                              ARTIFACT_NAME="app", ARTIFACT_MERGE="false",
-                             ARTIFACT_PATTERN="", ARTIFACT_ID="",
+                             ARTIFACT_PATTERN="", ARTIFACT_ID="", ARTIFACT_SHA256="",
                              ARTIFACT_PATH=str(self.source))
         context.start()
         self.addCleanup(context.stop)
 
     def send(self):
         transfer.upload(self.store, "bucket", self.prefix, self.folder)
+        self.outputs = dict(line.split("=", 1) for line in Path(os.environ["GITHUB_OUTPUT"]).read_text().splitlines())
 
     def receive(self):
         os.environ["ARTIFACT_PATH"] = str(self.dest)
+        if not os.environ["ARTIFACT_PATTERN"] and hasattr(self, "outputs"):
+            os.environ.update(ARTIFACT_ID=self.outputs["artifact-id"],
+                              ARTIFACT_SHA256=self.outputs["artifact-sha256"])
         transfer.download(self.store, "bucket", self.prefix, self.folder)
+
+    def test_retry_uses_original_key_and_build_digest(self):
+        (self.source / "file").write_text("original")
+        self.send()
+        original = self.outputs
+        os.environ["GITHUB_RUN_ATTEMPT"] = "2"
+        (self.source / "file").write_text("different")
+        self.send()
+        newer = self.outputs
+        self.outputs = original
+        with patch.object(self.store, "get_paginator", side_effect=AssertionError):
+            self.receive()
+        self.assertEqual((self.dest / "file").read_text(), "original")
+        self.dest = self.folder / "second"
+        self.store.objects[original["artifact-id"]] = self.store.objects[newer["artifact-id"]]
+        with self.assertRaisesRegex(ValueError, "digest"):
+            self.receive()
+        self.assertFalse(self.dest.exists())
+
+    def test_named_download_requires_both_build_outputs(self):
+        (self.source / "file").write_text("original")
+        self.send()
+        for key, digest in (("", ""), ("", self.outputs["artifact-sha256"]),
+                            (self.outputs["artifact-id"], ""), (self.outputs["artifact-id"], "bad")):
+            with self.subTest(key=key, digest=digest):
+                self.outputs = {"artifact-id": key, "artifact-sha256": digest}
+                with self.assertRaisesRegex(ValueError, "build outputs"):
+                    self.receive()
+                self.assertFalse(self.dest.exists())
 
     def test_exact_retry_and_retention(self):
         (self.source / "file").write_bytes(b"ok")
@@ -126,7 +159,7 @@ class Transfer(unittest.TestCase):
                     self.send()
                 self.assertFalse(self.store.objects)
                 self.assertFalse(Path(os.environ["GITHUB_OUTPUT"]).exists())
-        with self.assertRaises(FileNotFoundError):
+        with self.assertRaisesRegex(ValueError, "build outputs"):
             self.receive()
         self.assertFalse(self.dest.exists())
 

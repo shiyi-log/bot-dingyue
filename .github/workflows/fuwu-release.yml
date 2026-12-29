@@ -49,6 +49,8 @@ jobs:
         uses: ./.github/actions/s3-artifact
         with:
           operation: download
+          artifact-ids: ${{ needs.validate.outputs.artifact_key }}
+          expected-sha256: ${{ needs.validate.outputs.artifact_sha256 }}
           bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
           region: ${{ vars.S3_ARTIFACT_REGION }}
           role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}

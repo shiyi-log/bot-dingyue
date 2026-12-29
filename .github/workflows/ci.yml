@@ -11,6 +11,13 @@ on:
         description: Numeric bot-dingyue version to package after the production build
         type: string
         default: ""
+    outputs:
+      artifact_key:
+        description: S3 object key of the verified release build
+        value: ${{ jobs.release-frontend.outputs.artifact_key }}
+      artifact_sha256:
+        description: SHA-256 of the release ZIP before upload
+        value: ${{ jobs.release-frontend.outputs.artifact_sha256 }}
 
 permissions:
   contents: read
@@ -211,6 +218,7 @@ jobs:
           --frontend-dist apps/web-antd/dist --output "$RUNNER_TEMP/bot-dingyue-release"
 
       - name: Upload the release assets for the publish job
+        id: archive
         if: github.job == 'release-frontend'
         uses: ./.github/actions/s3-artifact
         with:
@@ -233,6 +241,9 @@ jobs:
       contents: read
       id-token: write
     runs-on: *frontend_runner
+    outputs:
+      artifact_key: ${{ steps.archive.outputs.artifact-id }}
+      artifact_sha256: ${{ steps.archive.outputs.artifact-sha256 }}
     timeout-minutes: 25
     defaults: *frontend_defaults
     steps: *frontend_steps

@@ -99,6 +99,7 @@ def upload(s3, bucket, prefix, tmp):
     })
     with open(env["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
         print("artifact-id=" + key, file=out)
+        print("artifact-sha256=" + sha, file=out)
     print(f"Uploaded {key} (sha256 {sha})")
 
 
@@ -150,9 +151,15 @@ def extract(archive, root, written):
 def download(s3, bucket, prefix, tmp):
     name, exact = env["ARTIFACT_NAME"], env["ARTIFACT_ID"]
     pattern = env["ARTIFACT_PATTERN"]
-    if not name and not pattern and not exact:
-        raise ValueError("An artifact name, key or explicit pattern is required")
-    objects = select(keys(s3, bucket, prefix), prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
+    expected = env["ARTIFACT_SHA256"]
+    if pattern and not (name or exact or expected):
+        candidates = keys(s3, bucket, prefix)
+    else:
+        # 按名称下载必须使用构建作业传递的原始键和摘要，重试时也不按名称搜索。
+        if pattern or not exact or not re.fullmatch(r"[a-f0-9]{64}", expected):
+            raise ValueError("Missing or invalid build outputs")
+        candidates = [exact]
+    objects = select(candidates, prefix, int(env["GITHUB_RUN_ATTEMPT"]), name, pattern, exact)
     dest = Path(env["ARTIFACT_PATH"])
     if dest.is_symlink():
         raise ValueError("Refusing symlink destination")
@@ -172,8 +179,10 @@ def download(s3, bucket, prefix, tmp):
                 raise ValueError("Missing or invalid SHA-256 metadata")
             if info.get("revision") != env["GITHUB_SHA"]:
                 raise ValueError("Artifact revision mismatch")
+            if expected and info["sha256"] != expected:
+                raise ValueError("Artifact digest differs from build output")
             s3.download_file(bucket, key, str(archive))
-            if digest(archive) != info.get("sha256"):
+            if digest(archive) != (expected or info["sha256"]):
                 raise ValueError("Artifact checksum mismatch")
             extract(archive, staged if flat else staged / label, written)
             print("Verified " + key)
