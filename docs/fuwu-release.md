@@ -2,7 +2,7 @@
 
 [组织仓库](https://github.com/shiyi-work/bot-dingyue)发布 GitHub 正式版，随后同步到[个人仓库](https://github.com/shiyi-log/bot-dingyue)。工作流文件沿用 `fuwu-release.yml`，正式发布仍在 GitHub 上创建标签、Release 和附件。本流程不写入 Fuwu，不切换线上服务。原项目 `shiyi-work/bot` 的发布记录、下载渠道和凭据不参与本项目发布。
 
-构建和发布任务通过 GitHub OIDC 获取临时 AWS 凭据，在私有 S3 桶中交接已验证的构建产物，保留 7 天。配置仓库变量 `S3_ARTIFACT_BUCKET`、`S3_ARTIFACT_REGION` 和 `S3_ARTIFACT_ROLE_ARN`。正式附件仍由 GitHub Release 发布。
+普通 CI 不申请 OIDC 令牌。只有本仓库从 `main` 手动发版并指定版本时，发行构建和发布任务才通过 GitHub OIDC 获取临时 AWS 凭据，在私有 S3 桶中交接已验证的构建产物，保留 7 天。配置仓库变量 `S3_ARTIFACT_BUCKET`、`S3_ARTIFACT_REGION` 和 `S3_ARTIFACT_ROLE_ARN`。正式附件仍由 GitHub Release 发布。
 
 ## 准备候选
 
