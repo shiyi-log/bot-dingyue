@@ -21,24 +21,41 @@ jobs:
       contents: read
       id-token: write
     name: Validate and package the selected main revision
-    if: &release_gate >-
+    if: >-
       inputs.version != '' && github.event_name == 'workflow_dispatch' &&
       github.repository == 'shiyi-work/bot-dingyue' && github.ref == 'refs/heads/main' &&
       github.workflow_ref == 'shiyi-work/bot-dingyue/.github/workflows/fuwu-release.yml@refs/heads/main'
     uses: ./.github/workflows/ci.yml
+    secrets:
+      S3_ARTIFACT_BUCKET: ${{ secrets.S3_ARTIFACT_BUCKET }}
+      S3_ARTIFACT_ROLE_ARN: ${{ secrets.S3_ARTIFACT_ROLE_ARN }}
     with:
       release_version: ${{ inputs.version }}
 
   publish:
     name: Publish bot-dingyue assets on GitHub
     needs: validate
-    if: *release_gate
+    if: >-
+      needs.validate.result == 'success' &&
+      inputs.version != '' && github.event_name == 'workflow_dispatch' &&
+      github.repository == 'shiyi-work/bot-dingyue' && github.ref == 'refs/heads/main' &&
+      github.workflow_ref == 'shiyi-work/bot-dingyue/.github/workflows/fuwu-release.yml@refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       id-token: write
       contents: write
     steps:
+      - name: Require all three outputs from the successful release build
+        shell: bash
+        env:
+          KEY: ${{ needs.validate.outputs.artifact_key }}
+          VERSION_ID: ${{ needs.validate.outputs.artifact_version_id }}
+          DIGEST: ${{ needs.validate.outputs.artifact_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ -n "$KEY" && -n "$VERSION_ID" && "$VERSION_ID" != null && "$DIGEST" =~ ^[0-9a-f]{64}$ ]]
+
       - name: Check out the tested revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -49,13 +66,13 @@ jobs:
         uses: ./.github/actions/s3-artifact
         with:
           operation: download
+          release-version: ${{ inputs.version }}
+          artifact-version-id: ${{ needs.validate.outputs.artifact_version_id }}
           artifact-ids: ${{ needs.validate.outputs.artifact_key }}
           expected-sha256: ${{ needs.validate.outputs.artifact_sha256 }}
-          bucket: ${{ vars.S3_ARTIFACT_BUCKET }}
+          bucket: ${{ secrets.S3_ARTIFACT_BUCKET }}
           region: ${{ vars.S3_ARTIFACT_REGION }}
-          role-arn: ${{ vars.S3_ARTIFACT_ROLE_ARN }}
-          name: bot-dingyue-release
-          path: ${{ runner.temp }}/bot-dingyue-release
+          role-arn: ${{ secrets.S3_ARTIFACT_ROLE_ARN }}
 
       - name: Verify and publish the GitHub Release
         env:
