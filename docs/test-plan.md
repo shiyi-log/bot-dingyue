@@ -2,8 +2,6 @@
 
 ## 基线与门槛
 
-本计划列出 v0.3.0 候选版本的验收目标。单篇分享用例需在频道入口与发送回执处理合并后执行，准备阶段仅验证迁移、回退和临时消息传输。
-
 本仓库使用独立的 bot-dingyue 版本序列，首个正式版本为 `v0.0.1`。每轮以实际候选 SHA 为证据索引。适用范围包括 Django API、Vben、Telegram Bot 与个人账号、客服、TRON 订阅和通知、商城、SQLite、MySQL、Redis、GitHub 发行制品及 Docker 托管部署。 [后端 API 契约](backend-api.md) · [版本记录](version-record.md)
 
 | 门槛 | 通过条件 |

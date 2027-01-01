@@ -7,8 +7,9 @@ from datetime import datetime, timedelta
 from typing import Any
 
 from django.db import DatabaseError, transaction
-from django.db.models import Q
+from django.db.models import Q, QuerySet
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare, salted_hmac
 
 from botcore.bot.identity import enabled_binding
 from botcore.bot.transport import (
@@ -28,8 +29,9 @@ from botcore.models import (
     TelegramUser,
 )
 from botcore.reading.callbacks import ReadingCallback
-from botcore.reading.entitlements import has_reading_access
+from botcore.reading.entitlements import has_article_reward, has_reading_access
 from botcore.reading.points import reading_day
+from botcore.tron.persistence import reserve_sqlite_write
 from botcore.tron.telegram_message import TELEGRAM_TEXT_LIMIT, telegram_text_length
 
 
@@ -63,21 +65,29 @@ def _telegram_user(data: dict[str, Any]) -> TelegramUser:
     return user
 
 
-def _article(article_id: int, bot: TelegramBot | int) -> TelegramReadingArticle | None:
-    return TelegramReadingArticle.objects.select_related("channel", "bot").filter(
-        pk=article_id, bot=bot, enabled=True, channel__group_type=TelegramGroup.GroupType.CHANNEL,
+def _available_articles(bot: TelegramBot | int) -> QuerySet[TelegramReadingArticle]:
+    """预览、接收发送回执和阅读时都只接受当前仍与机器人关联的来源频道。"""
+    return TelegramReadingArticle.objects.filter(
+        bot=bot, bot__enabled=True, enabled=True, channel__group_type=TelegramGroup.GroupType.CHANNEL,
         channel__bots__bot=bot, channel__bots__group_type=TelegramGroup.GroupType.CHANNEL,
-    ).first()
+    )
+
+
+def _article(article_id: int, bot: TelegramBot | int) -> TelegramReadingArticle | None:
+    return _available_articles(bot).select_related("channel", "bot").filter(pk=article_id).first()
 
 
 def _bound_article(article_id: int, bot: TelegramBot, telegram_bot_id: int) -> TelegramReadingArticle | None:
     """轮询进程可能还持有换绑前的对象，传输身份必须同时匹配当前数据库记录。"""
     if not is_valid_update_id(telegram_bot_id) or bot.telegram_id != telegram_bot_id:
         return None
-    # 身份复核与分享、点击同事务，直到奖励和授权一起提交。更新入口已先取得机器人写锁。
-    if not TelegramBot.objects.select_for_update().filter(
+    # 与轮询入口使用相同的锁顺序。即使单独调用回执服务，也在查询奖励前锁住同一机器人，
+    # 直到新卡和奖励一起提交。SQLite 通过空更新先预留写事务，不修改机器人配置。
+    reserve_sqlite_write(TelegramBot.objects.filter(pk__isnull=True), "enabled")
+    locked = TelegramBot.objects.select_for_update().only("pk").filter(
         pk=bot.pk, enabled=True, telegram_id=telegram_bot_id,
-    ).exists():
+    ).first()
+    if locked is None:
         return None
     article = _article(article_id, bot)
     if not article or not article.bot.enabled or article.bot.telegram_id != telegram_bot_id:
@@ -92,28 +102,27 @@ def _article_key(article: TelegramReadingArticle) -> str:
     return str(article.pk)
 
 
-def article_reply_markup(article: TelegramReadingArticle, *, channel_post: bool = False) -> dict[str, Any]:
-    """普通频道帖只提供阅读回调，私聊和内联结果可发起分享。"""
-    key = _article_key(article)
-    read = {"text": "查看文章", "callback_data": f"lr:{key}"}
-    # 频道直接发帖时用户看不到发送机器人的身份，Telegram 拒绝内联切换按钮。
-    if channel_post:
-        return {"inline_keyboard": [[read]]}
+def _share_button(article: TelegramReadingArticle, label: str) -> dict[str, Any]:
     return {
-        "inline_keyboard": [[
-            read,
-            {
-                "text": "分享文章",
-                "switch_inline_query_chosen_chat": {
-                    "query": key,
-                    "allow_user_chats": False,
-                    "allow_bot_chats": False,
-                    "allow_group_chats": True,
-                    "allow_channel_chats": True,
-                },
-            },
-        ]],
+        "text": label,
+        "switch_inline_query_chosen_chat": {
+            "query": _article_key(article),
+            "allow_user_chats": False, "allow_bot_chats": False,
+            "allow_group_chats": True, "allow_channel_chats": True,
+        },
     }
+
+
+def article_reply_markup(article: TelegramReadingArticle, *, channel_post: bool = False) -> dict[str, Any]:
+    """频道原帖只放回调。内联卡和临时回复可以直接打开目标选择器。"""
+    key = _article_key(article)
+    single = article.tier == TelegramReadingArticle.Tier.SHARE
+    read = {"text": "查看全文" if single else "查看文章", "callback_data": f"lr:{key}"}
+    if channel_post:
+        buttons = [{"text": "分享解锁", "callback_data": f"ls:{key}"}, read] if single else [read]
+    else:
+        buttons = [read, _share_button(article, "分享解锁" if single else "分享文章")]
+    return {"inline_keyboard": [buttons]}
 
 
 def public_summary(article: TelegramReadingArticle, suffix: str = "") -> str:
@@ -127,9 +136,7 @@ def public_summary(article: TelegramReadingArticle, suffix: str = "") -> str:
 def inline_results(bot: TelegramBot, query: str, chat_type: str = "") -> list[dict[str, Any]]:
     """返回只含摘要的内联结果，正文永远留在后台。"""
     value = query.strip()
-    articles = TelegramReadingArticle.objects.filter(
-        bot=bot, enabled=True, channel__group_type=TelegramGroup.GroupType.CHANNEL,
-    ).order_by("-updated_at", "-id")
+    articles = _available_articles(bot).order_by("-updated_at", "-id")
     if value:
         if value.isascii() and value.isdecimal():
             articles = articles.filter(pk=int(value))
@@ -160,7 +167,10 @@ def record_inline_query(update: dict[str, Any], bot: TelegramBot) -> tuple[int |
     sender = query.get("from")
     query_text = query.get("query", "")
     chat_type = query.get("chat_type", "")
-    if not isinstance(sender, dict) or not isinstance(query_text, str) or not isinstance(chat_type, str):
+    if (
+        not isinstance(sender, dict) or not is_valid_update_id(sender.get("id")) or sender.get("is_bot")
+        or not isinstance(query_text, str) or not isinstance(chat_type, str)
+    ):
         return None, []
     user = _telegram_user(sender)
     if chat_type not in SHARE_CHAT_TYPES:
@@ -168,11 +178,12 @@ def record_inline_query(update: dict[str, Any], bot: TelegramBot) -> tuple[int |
     return user.telegram_id, inline_results(bot, query_text, chat_type)
 
 
+@retry_sqlite_write
 @transaction.atomic
 def record_chosen_inline_result(
     update: dict[str, Any], bot: TelegramBot, telegram_bot_id: int,
 ) -> TelegramReadingShareCard | None:
-    """首次选择固定分享人、计奖时间和卡片有效期，重复通知不刷新。"""
+    """发送回执固定分享人和时间，单篇在同一事务中发奖。重复通知只返回原卡。"""
     chosen = update.get("chosen_inline_result")
     if not isinstance(chosen, dict):
         return None
@@ -203,7 +214,7 @@ def record_chosen_inline_result(
     sharer = _telegram_user(sender)
     now = timezone.now()
     settings = reading_settings(bot)
-    return TelegramReadingShareCard.objects.create(
+    card = TelegramReadingShareCard.objects.create(
         bot=bot,
         telegram_bot_id=telegram_bot_id,
         article=article,
@@ -215,6 +226,31 @@ def record_chosen_inline_result(
         expires_at=now + timedelta(hours=min(settings.card_valid_hours, MAX_CARD_HOURS)),
         target_chat_type=target_type,
     )
+    if article.tier == TelegramReadingArticle.Tier.SHARE:
+        _award_article_on_send(card, settings)
+    return card
+
+
+def _award_article_on_send(card: TelegramReadingShareCard, settings: TelegramReadingSettings) -> None:
+    """仅在新建卡片时调用，事务仍持有 _bound_article 取得的机器人写锁。"""
+    article = card.article
+    now = card.selected_at
+    if not settings.rewards_enabled:
+        card.reward_failure = "rewards_disabled"
+    elif has_article_reward(
+        bot=card.bot, telegram_bot_id=card.telegram_bot_id, article=article, user=card.sharer, now=now,
+    ):
+        card.reward_failure = "article_already_unlocked"
+    else:
+        minutes = _article_reward_minutes(settings)
+        # 发送回执不含点击者或目标会话编号。按卡片唯一性去重，不套用旧版按目标计次的限制。
+        TelegramReadingReward.objects.create(
+            bot=card.bot, telegram_bot_id=card.telegram_bot_id, channel=article.channel, card=card,
+            sharer=card.sharer, scope_article_id=article.pk, reward_date=reading_day(now),
+            minutes=minutes, article_expires_at=now + timedelta(minutes=minutes),
+        )
+        card.rewarded_at = now
+    card.save(update_fields=["rewarded_at", "reward_failure"])
 
 
 def _grant_access_locked(
@@ -264,7 +300,9 @@ def _try_reward(
     *, callback: ReadingCallback, article: TelegramReadingArticle, telegram_bot_id: int,
     clicker: TelegramUser, now: datetime,
 ) -> str | None:
-    """分享回执确定分享者和业务日，首次有效点击提供目标会话，允许本人领取。"""
+    """仅旧频道奖励使用点击回执。任何单篇卡片的点击都不会新建奖励。"""
+    if article.tier == TelegramReadingArticle.Tier.SHARE:
+        return None
     if not callback.inline_message_id:
         return "missing_inline_message"
     bot = article.bot
@@ -275,6 +313,9 @@ def _try_reward(
     ).first()
     if card is None or card.sharer_id is None or card.selected_at is None:
         return "share_card_missing"
+    # 单篇卡若发出时已处理过，文章后来改层也不能通过点击补领频道奖励。
+    if card.reward_failure in {"rewards_disabled", "article_already_unlocked"}:
+        return None
     if card.rewarded_at is not None or TelegramReadingReward.objects.filter(card=card).exists():
         return None
     if card.expires_at is None or card.expires_at <= now:
@@ -289,25 +330,17 @@ def _try_reward(
     if not settings.rewards_enabled:
         return "rewards_disabled"
 
-    # 单篇奖励的截止时间随该次点击落库，不写频道授权，也不叠加剩余时间。
-    # 其余类型沿用旧规则，同一目标会话的当日额度由所有积分奖励共用。
-    single_article = article.tier == TelegramReadingArticle.Tier.SHARE
-    minutes = _article_reward_minutes(settings) if single_article else settings.reward_minutes
+    # 同一目标会话的当日额度由所有频道积分奖励共用。
     reward, created = TelegramReadingReward.objects.get_or_create(
         bot=bot, telegram_bot_id=telegram_bot_id, sharer_id=card.sharer_id,
-        scope_article_id=article.pk if single_article else 0,
-        target_chat_instance=callback.chat_instance, reward_date=reading_day(card.selected_at),
-        defaults={
-            "channel": article.channel, "clicker": clicker, "card": card, "minutes": minutes,
-            "article_expires_at": now + timedelta(minutes=minutes) if single_article else None,
-        },
+        scope_article_id=0, target_chat_instance=callback.chat_instance, reward_date=reading_day(card.selected_at),
+        defaults={"channel": article.channel, "clicker": clicker, "card": card, "minutes": settings.reward_minutes},
     )
     if created:
-        if not single_article:
-            _grant_access_locked(
-                bot=bot, telegram_bot_id=telegram_bot_id, article=article, user=card.sharer,
-                duration=timedelta(minutes=reward.minutes), source=TelegramReadingAccess.Source.SHARE_REWARD, now=now,
-            )
+        _grant_access_locked(
+            bot=bot, telegram_bot_id=telegram_bot_id, article=article, user=card.sharer,
+            duration=timedelta(minutes=reward.minutes), source=TelegramReadingAccess.Source.SHARE_REWARD, now=now,
+        )
         card.rewarded_at = now
     card.target_chat_instance = callback.chat_instance
     card.target_chat_id = callback.chat["id"] if callback.chat else None
@@ -392,6 +425,16 @@ def refresh_reading_reply(
             return None, True
     parts = _article_parts(article)
     index = reply["reading_part"]["index"]
+    if article.tier == TelegramReadingArticle.Tier.SHARE:
+        # 一次回调只发一页。后续页携带文章版本，重新核对点击人的权益。
+        if not reply.get("ephemeral_callback_id") or not 0 <= index < len(parts):
+            return None, True
+        markup = None
+        if index + 1 < len(parts):
+            signature = _page_signature(article, telegram_bot_id, reader, index + 1)
+            page = f"lp:{_article_key(article)}:{index + 1}:{signature}"
+            markup = {"inline_keyboard": [[{"text": "下一页", "callback_data": page}]]}
+        return {"chat_id": reader, "text": parts[index], "reply_markup": markup}, True
     return {
         "chat_id": reader, "text": parts[index],
         "reply_markup": article_reply_markup(article) if index == len(parts) - 1 else None,
@@ -410,9 +453,43 @@ def _share_hint(settings: TelegramReadingSettings, failure: str | None, *, share
     minutes = _article_reward_minutes(settings)
     duration = f"{minutes // 60} 小时" if minutes % 60 == 0 else f"{minutes} 分钟"
     return (
-        "点「分享文章」把这篇文章发到群组或频道，再点卡片上的「查看文章」。"
-        f"核验成功后，仅解锁这篇文章 {duration}。"
+        "点「选择群组或频道」，发送这篇文章的卡片。"
+        f"发送成功后，返回原帖点「查看全文」，仅解锁本篇 {duration}。"
     )
+
+
+def _page_signature(article: TelegramReadingArticle, telegram_bot_id: int, reader_id: int, page: int) -> str:
+    # 只在上一页生成后续按钮。128 位签名使最长的回调仍只有 58 字节，权限另行逐页核验。
+    binding = f"{telegram_bot_id}:{article.pk}:{article.updated_at.isoformat()}:{reader_id}:{page}"
+    return salted_hmac("botcore.reading.page", binding, algorithm="sha256").hexdigest()[:32]
+
+
+def _single_article_reply(
+    callback: ReadingCallback, article: TelegramReadingArticle, reader: TelegramUser,
+    telegram_bot_id: int, now: datetime,
+) -> dict[str, Any]:
+    if callback.page:
+        expected = _page_signature(article, telegram_bot_id, callback.sender_id, callback.page)
+        if not constant_time_compare(callback.page_signature, expected) or callback.page >= len(_article_parts(article)):
+            return {"text": "文章已变更或翻页按钮已失效，请从原帖重新查看。", "reply_markup": None}
+    if not callback.share and has_reading_access(
+        bot=article.bot, telegram_bot_id=telegram_bot_id, article=article, user=reader, now=now,
+    ):
+        return {
+            "text": "", "reply_markup": None,
+            "reading_part": {
+                "article": article.pk, "channel": article.channel_id, "tier": article.tier,
+                "version": article.updated_at.isoformat(), "index": callback.page,
+            },
+        }
+    settings = reading_settings(article.bot)
+    hint = _share_hint(settings, None, share_or_paid=True)
+    if settings.paid_product_id:
+        hint += "\n有效付费订阅者可直接查看全文。"
+    markup = None
+    if settings.rewards_enabled:
+        markup = {"inline_keyboard": [[_share_button(article, "选择群组或频道")]]}
+    return {"text": public_summary(article, f"\n\n{hint}"), "reply_markup": markup}
 
 
 @transaction.atomic
@@ -420,10 +497,21 @@ def reading_callback_replies(
     callback: ReadingCallback, bot: TelegramBot, telegram_bot_id: int, *, allow_reward: bool = True,
 ) -> list[dict[str, Any]]:
     article = _bound_article(callback.article_id, bot, telegram_bot_id)
-    if article is None:
-        return [{"chat_id": callback.sender_id, "text": "这篇文章已下线。", "reply_markup": None}]
+    if article is None or (
+        (callback.share or callback.page) and article.tier != TelegramReadingArticle.Tier.SHARE
+    ):
+        return [{
+            "chat_id": callback.sender_id, "text": "这篇文章已下线或已变更。", "reply_markup": None,
+            "ephemeral_callback_id": callback.callback_id, "reading_preview": True,
+        }]
     clicker = _telegram_user(callback.sender)
     now = timezone.now()
+    if article.tier == TelegramReadingArticle.Tier.SHARE:
+        reply = _single_article_reply(callback, article, clicker, telegram_bot_id, now)
+        return [{
+            "chat_id": callback.sender_id, "ephemeral_callback_id": callback.callback_id,
+            "reading_preview": "reading_part" not in reply, **reply,
+        }]
     failure = None
     if allow_reward:
         failure = _try_reward(
@@ -442,12 +530,7 @@ def reading_callback_replies(
     if article.tier == TelegramReadingArticle.Tier.PAID:
         return [_preview(article, callback.sender_id, "本篇需要付费订阅，请发送 /subscribe 查看套餐。")]
     settings = reading_settings(bot)
-    share_or_paid = article.tier == TelegramReadingArticle.Tier.SHARE
-    hint = _share_hint(settings, failure, share_or_paid=share_or_paid)
-    if share_or_paid:
-        if settings.paid_product_id:
-            hint += "\n有效付费订阅者可直接阅读。点「阅读订阅」查看套餐。"
-        return [_preview(article, callback.sender_id, hint)]
+    hint = _share_hint(settings, failure, share_or_paid=False)
     return [_preview(article, callback.sender_id, f"本篇需要积分订阅。发送 /redeem 用 100 积分兑换 10 天。\n{hint}")]
 
 
